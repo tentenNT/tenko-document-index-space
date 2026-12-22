@@ -1,0 +1,8 @@
+{
+  "description": "A document index page that lists the user's Markdown documents grouped by topic folders, with a short description and an in-space reader for each document. Images are not indexed. It refreshes daily by content hash so newly added documents, such as nightly diary entries, appear automatically without rereading unchanged bodies.",
+  "entry": "client/dist/index.html",
+  "name": "ドキュメント目次",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "dokiyumentomu-ci"
+}
