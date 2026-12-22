@@ -2,6 +2,12 @@ import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk"
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
+import {
+  MAX_CONTENT_CHARS,
+  findDuplicatePath,
+  removalWouldBreachGuard,
+  validateReplacement,
+} from "./domain";
 
 const documentInput = z.object({
   category: z.string().trim().min(1).max(60),
@@ -10,7 +16,7 @@ const documentInput = z.object({
   path: z.string().trim().min(1).max(400),
   dateLabel: z.string().trim().max(30).default(""),
   // base64化された大きな本文も受け付けられる上限。
-  content: z.string().max(2000000).default(""),
+  content: z.string().max(MAX_CONTENT_CHARS).default(""),
   // 実ファイルのバイト列のSHA-256（差分更新の比較用）。空なら本文から計算する。
   // 走査で得たファイルのハッシュがある場合は、それをそのまま渡す。
   contentHash: z
@@ -118,35 +124,32 @@ function metaUpsert(ctx: Ctx, key: string, value: string) {
     .onConflictDoUpdate({ target: schema.meta.key, set: { value } });
 }
 
-/** 置き換えを中止したことを記録する。既存の索引には触れない。 */
+/**
+ * 置き換えを中止したことを記録する。既存の索引には触れない。
+ * あわせて未確認の失敗（refresh_failure_pending）を残す。これがある間は
+ * markRefreshChecked の ok:true を成功として記録せず、失敗として扱う。
+ * 削除拒否の直後に成功扱いで上書きされる事故を、タスク側の指示だけでなく
+ * サーバー側でも防ぐための仕組みである。
+ */
 async function recordRejection(ctx: Ctx, reason: string, attempted: number, current: number) {
   const db = ctx.db<typeof schema>();
   const note = `${new Date().toISOString()} 置き換え中止: ${reason}（取得${attempted}件／現在の索引${current}件）`;
   await db.batch([
     metaUpsert(ctx, "last_refresh_rejected", note),
     metaUpsert(ctx, "last_refresh_status", "rejected"),
+    metaUpsert(ctx, "refresh_failure_pending", note),
   ]);
 }
 
-/**
- * 新しい索引データが妥当か検証する。妥当でなければ中止理由を返す。
- * - 取得件数が0件
- * - 必須項目（category・title・path）が欠けた項目がある
- * - 取得件数が現在の索引件数の半分未満（1件だけの索引で上書きする事故の防止）
- */
-function validateReplacement(
-  docs: Pick<DocumentInput, "category" | "title" | "path">[],
-  currentCount: number,
-): string | null {
-  if (docs.length === 0) return "取得件数が0件のため";
-  const missing = docs.findIndex(
-    (d) => !d.category.trim() || !d.title.trim() || !d.path.trim(),
-  );
-  if (missing !== -1) return `${missing + 1}件目に必須項目（category・title・path）の欠けがあるため`;
-  if (currentCount > 0 && docs.length * 2 < currentCount) {
-    return `取得件数（${docs.length}件）が現在の索引件数（${currentCount}件）の半分未満のため`;
-  }
-  return null;
+/** 未確認の失敗が残っていればその記録を返す。なければ空文字。 */
+async function pendingRefreshFailure(ctx: Ctx): Promise<string> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.meta)
+    .where(eq(schema.meta.key, "refresh_failure_pending"))
+    .limit(1);
+  return rows[0]?.value ?? "";
 }
 
 async function liveCount(ctx: Ctx): Promise<number> {
@@ -244,7 +247,7 @@ async function replaceIndexGuarded(
   return { replaced: true, count: docs.length, reason: "" };
 }
 
-const REFRESH_TASK = `ドキュメント目次スペース（slug: dokiyumentomu-ci）の索引を、現在のワークスペースの実ファイルと差分同期してください。
+export const REFRESH_TASK = `ドキュメント目次スペース（slug: dokiyumentomu-ci）の索引を、現在のワークスペースの実ファイルと差分同期してください。
 
 最重要: 変更のないドキュメントの本文は絶対に読まないこと。巨大なドキュメントでも、更新のたびに本文を読み直してトークンを消費しないための仕様です。本文に触れるのは新規・変更されたファイルだけ、それも説明文のために先頭約2,000字までです。本文の投入は $file 方式で、モデル出力を経由させません。
 
@@ -311,15 +314,19 @@ PY
 - ハッシュ不一致（contentHash が空の場合も含む）: 変更あり。
 - 索引にあってスクリプト結果にない path: 削除されたファイル。
 
-5. 新規・変更ありのファイルだけを upsertDocuments で投入する（1回最大5件、100KBを超えるファイルは単独で送る）。
+5. 投入前の安全確認（ここで中止する場合は索引に一切触れず、markRefreshChecked の引数 {"ok": false, "reason": 理由, "scannedCount": 取得件数} を結果として返して終了する。ok: true は絶対に返さない）:
+- 新規・変更ありのファイルに 1,500,000 バイトを超えるものがある場合。本文は base64 化して送るため、それ以上は content の上限（2,000,000文字）を超えて投入できない。既存本文を保持したまま、サイズ超過を明示的な失敗として記録する。
+- 削除対象の件数が多く、削除後の索引が現在の索引件数の半分未満になる場合。removeDocuments の安全装置で拒否される削除を、成功扱いにしないためである。
+
+6. 新規・変更ありのファイルだけを upsertDocuments で投入する（1回最大5件、100KBを超えるファイルは単独で送る）。upsertDocuments が失敗したら、それ以上進めず markRefreshChecked の引数 {"ok": false, "reason": "投入に失敗したため", "scannedCount": 取得件数} を結果として返して終了する。
 - category・title・dateLabel: スクリプトの結果を使う。title がファイル名由来（見出しがなかった）場合は、先頭を読んだついでに適切な題名に直してよい。
 - description: 新規ファイルは先頭約2,000字までだけ読んで一文で書く（goals 配下は、どの目標のものかも分かるように）。変更ファイルは listDocuments の既存 description を再利用し、内容と合わなくなった場合だけ先頭約2,000字を読んで書き直す。
 - content: {"$file": "絶対パス"} の形で渡す（ランタイムがファイルのバイト列を base64 で送り、サーバー側で復号される）。本文を自分の出力に書き写さないこと。
 - contentHash: スクリプトの sha256 をそのまま渡す。
 
-6. 削除されたファイルがあれば removeDocuments に {"paths": [削除されたpath...]} で渡す。
+7. 削除されたファイルがあれば removeDocuments に {"paths": [削除されたpath...]} で渡し、戻り値を必ず確認する。refused: true の場合やアクション自体が失敗した場合は、成功経路へ進まず markRefreshChecked の引数 {"ok": false, "reason": 拒否・失敗の理由, "scannedCount": 取得件数} を結果として返して終了する。既存索引は保持されたまま、同期失敗として記録される。
 
-7. 最後に markRefreshChecked の引数 {"ok": true, "scannedCount": 取得件数} を結果として返す。変更が何もなかった場合も同じで、その場合は索引には触れず最終確認時刻だけが記録される。
+8. すべての投入と削除が成功した場合にだけ、最後に markRefreshChecked の引数 {"ok": true, "scannedCount": 取得件数} を結果として返す。変更が何もなかった場合も同じで、その場合は索引には触れず最終確認時刻だけが記録される。
 
 ドキュメントのファイル名は原則として日本語（題名を基にし、日付が要るものは -YYYY-MM-DD 付き、固有名詞は元の表記のまま）。2026-12-21に既存ファイルも日本語名へリネーム済みなので、path は必ずスクリプトが出力した現在の実ファイル名のまま使うこと。旧い英字名を推測で書かないこと。実在するファイルだけを載せ、推測で項目を作らないこと。`;
 
@@ -452,6 +459,17 @@ export const Actions = {
         .where(eq(schema.documents.staged, 1));
       const base = existing.length;
       const docs = decodeDocuments(args.documents);
+      // path は文書のキー。チャンク内・投入済み staged のどちらと重複しても受け付けない。
+      const stagedPaths = (
+        await db
+          .select({ path: schema.documents.path })
+          .from(schema.documents)
+          .where(eq(schema.documents.staged, 1))
+      ).map((r) => r.path);
+      const duplicate = findDuplicatePath([...stagedPaths, ...docs.map((d) => d.path)]);
+      if (duplicate !== null) {
+        throw new Error(`path が重複しているため段階投入を受け付けない: ${duplicate}`);
+      }
       const hashes = await Promise.all(docs.map((doc) => resolveContentHash(doc)));
       const statements: BatchItem<"sqlite">[] = docs.map((doc, i) =>
         db.insert(schema.documents).values({
@@ -538,6 +556,10 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const docs = decodeDocuments(args.documents);
+      const duplicate = findDuplicatePath(docs.map((d) => d.path));
+      if (duplicate !== null) {
+        throw new Error(`path が重複しているため投入を受け付けない: ${duplicate}`);
+      }
       let inserted = 0;
       let updated = 0;
       for (const doc of docs) {
@@ -619,7 +641,7 @@ export const Actions = {
         .select({ id: schema.documents.id })
         .from(schema.documents)
         .where(and(eq(schema.documents.staged, 0), inArray(schema.documents.path, args.paths)));
-      if (current > 0 && (current - matched.length) * 2 < current) {
+      if (removalWouldBreachGuard(current, matched.length)) {
         const reason = `削除対象（${matched.length}件）が現在の索引件数（${current}件）の半分を超えるため`;
         await recordRejection(ctx, reason, current - matched.length, current);
         return { removed: 0, count: current, refused: true, reason };
@@ -649,27 +671,45 @@ export const Actions = {
       reason: z.string().trim().max(300).default(""),
       scannedCount: z.number().int().min(0).optional(),
     }),
-    response: z.object({ recorded: z.boolean(), count: z.number() }),
+    response: z.object({ recorded: z.boolean(), ok: z.boolean(), count: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const now = new Date().toISOString();
       if (args.ok) {
+        // 未確認の失敗（削除拒否など）が残っている間の ok:true は成功として
+        // 記録しない。失敗として記録し、未確認分はここで確認済みにする。
+        // 次回の正常な確認からは ok:true を受け付ける。
+        const pending = await pendingRefreshFailure(ctx);
+        if (pending) {
+          await db.batch([
+            metaUpsert(ctx, "last_checked_at", now),
+            metaUpsert(ctx, "last_refresh_status", "rejected"),
+            metaUpsert(ctx, "refresh_failure_pending", ""),
+          ]);
+          ctx.invalidateQueries();
+          return { recorded: true, ok: false, count: await liveCount(ctx) };
+        }
         await db.batch([
           metaUpsert(ctx, "last_checked_at", now),
           metaUpsert(ctx, "last_refresh_status", "ok"),
         ]);
-      } else {
-        const current = await liveCount(ctx);
-        await recordRejection(
-          ctx,
-          args.reason || "再走査が中止されたため",
-          args.scannedCount ?? 0,
-          current,
-        );
-        await db.batch([metaUpsert(ctx, "last_checked_at", now)]);
+        ctx.invalidateQueries();
+        return { recorded: true, ok: true, count: await liveCount(ctx) };
       }
+      const current = await liveCount(ctx);
+      await recordRejection(
+        ctx,
+        args.reason || "再走査が中止されたため",
+        args.scannedCount ?? 0,
+        current,
+      );
+      // 失敗として明示的に記録されたので、未確認分は確認済みにする。
+      await db.batch([
+        metaUpsert(ctx, "last_checked_at", now),
+        metaUpsert(ctx, "refresh_failure_pending", ""),
+      ]);
       ctx.invalidateQueries();
-      return { recorded: true, count: await liveCount(ctx) };
+      return { recorded: true, ok: false, count: await liveCount(ctx) };
     },
   }),
 
