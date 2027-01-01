@@ -247,6 +247,85 @@ class HookTest(unittest.TestCase):
             FAKE_EXIT="0")
         self.assertIn("SILENT:document-index-sync-ok", result.stdout)
 
+    def run_hook_via_stdin(self, cwd=None, **overrides):
+        # ランタイムの実行方法では BASH_SOURCE が未設定になる。
+        # 本文を標準入力から実行してその状態を再現する。
+        env = dict(self.env)
+        for key, value in overrides.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+        return subprocess.run(
+            ["bash", "-s"], input=HOOK.read_text(encoding="utf-8"),
+            env=env, cwd=cwd, capture_output=True, text=True, timeout=30)
+
+    def make_clone_layout(self):
+        home = Path(self.env["HOME"])
+        clone_script = (home / "workspace" / "github"
+                        / "tenko-document-index-space" / "scripts"
+                        / "sync_index.py")
+        clone_script.parent.mkdir(parents=True)
+        clone_script.write_text(FAKE_SYNC, encoding="utf-8")
+        return clone_script
+
+    def test_runs_without_bash_source_and_falls_back_to_clone(self):
+        # BASH_SOURCE 未設定でも標準エラーに何も出さず、
+        # 既定のclone配置へ倒れて正常終了する
+        self.make_clone_layout()
+        result = self.run_hook_via_stdin(
+            DOCUMENT_INDEX_SYNC_SCRIPT=None, FAKE_EXIT="0")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("SILENT:document-index-sync-ok", result.stdout)
+        self.assertEqual(result.stderr, "")
+
+    def test_without_bash_source_ignores_cwd_relative_scripts(self):
+        # BASH_SOURCE 未設定時に、作業ディレクトリの親にある
+        # 無関係な scripts/sync_index.py を相対解決と誤認しない
+        self.make_clone_layout()
+        work = Path(self.tmp.name) / "work"
+        (work / "scripts").mkdir(parents=True)
+        (work / "scripts" / "sync_index.py").write_text(
+            "import sys\n"
+            "print('{\"reason\": \"decoy\"}')\n"
+            "sys.exit(2)\n", encoding="utf-8")
+        cwd = work / "sub"
+        cwd.mkdir()
+        result = self.run_hook_via_stdin(
+            cwd=str(cwd), DOCUMENT_INDEX_SYNC_SCRIPT=None, FAKE_EXIT="0")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("SILENT:document-index-sync-ok", result.stdout)
+        self.assertEqual(result.stderr, "")
+
+    def test_relative_resolution_ignores_cdpath(self):
+        # CDPATH が設定されていても、相対パスで起動されたフックの
+        # 配置解決がCDPATH側の同名ディレクトリへ吸われない
+        root = Path(self.tmp.name) / "repo"
+        (root / "hooks").mkdir(parents=True)
+        (root / "scripts").mkdir()
+        (root / "hooks" / "tenko-document-index-sync.sh").write_bytes(
+            HOOK.read_bytes())
+        (root / "scripts" / "sync_index.py").write_text(
+            FAKE_SYNC, encoding="utf-8")
+        decoy = Path(self.tmp.name) / "decoy"
+        (decoy / "hooks").mkdir(parents=True)
+        (decoy / "scripts").mkdir()
+        (decoy / "scripts" / "sync_index.py").write_text(
+            "import sys\n"
+            "print('{\"reason\": \"decoy\"}')\n"
+            "sys.exit(2)\n", encoding="utf-8")
+        env = dict(self.env)
+        env.pop("DOCUMENT_INDEX_SYNC_SCRIPT", None)
+        env["CDPATH"] = str(decoy)
+        env["FAKE_EXIT"] = "0"
+        result = subprocess.run(
+            ["bash", "hooks/tenko-document-index-sync.sh"],
+            env=env, cwd=str(root), capture_output=True, text=True,
+            timeout=30)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("SILENT:document-index-sync-ok", result.stdout)
+        self.assertEqual(result.stderr, "")
+
     def test_runs_via_bash_without_execute_permission(self):
         # 仕様はbash経由実行であり、実行権限（Gitの100755）に依存しない
         hook_copy = Path(self.tmp.name) / "tenko-document-index-sync.sh"

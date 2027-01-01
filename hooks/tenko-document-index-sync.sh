@@ -18,10 +18,16 @@ db="${DOCUMENT_INDEX_DB_PATH:-$HOME/workspace/ts-spaces/dokiyumentomu-ci/app.db}
 # 同期本体の既定値は、まずこのスクリプトから見たリポジトリ相対の配置
 # （hooks/ の隣の scripts/）を使い、無ければ通常のclone配置を使う。
 # cloneのディレクトリ名に依存する場合は環境変数で差し替えること。
+# ランタイムの実行方法では BASH_SOURCE が未設定のため、その場合は
+# 相対解決を試みずclone配置へ倒す（作業ディレクトリ基準で探さない）。
 sync_script="${DOCUMENT_INDEX_SYNC_SCRIPT:-}"
 if [ -z "$sync_script" ]; then
-  hook_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  if [ -f "$hook_dir/../scripts/sync_index.py" ]; then
+  hook_source="${BASH_SOURCE[0]:-}"
+  hook_dir=""
+  if [ -n "$hook_source" ]; then
+    hook_dir="$(CDPATH= cd -- "$(dirname -- "$hook_source")" && pwd)"
+  fi
+  if [ -n "$hook_dir" ] && [ -f "$hook_dir/../scripts/sync_index.py" ]; then
     sync_script="$hook_dir/../scripts/sync_index.py"
   else
     sync_script="$HOME/workspace/github/tenko-document-index-space/scripts/sync_index.py"
