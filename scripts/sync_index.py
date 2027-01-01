@@ -144,11 +144,17 @@ def _list_dirs(path: Path) -> list[tuple[Path, bool]]:
     列挙時点の種別を保持することで、最初から通常ファイルだった項目と、
     走査中に消失したディレクトリを区別できる。
     """
+    result: list[tuple[Path, bool]] = []
     with os.scandir(path) as entries:
-        return sorted(
-            ((Path(entry.path), entry.is_dir()) for entry in entries),
-            key=lambda pair: pair[0].name,
-        )
+        for entry in entries:
+            try:
+                # 列挙後に消失した項目は、種別判定の前に stat で検出する。
+                entry.stat()
+            except FileNotFoundError as exc:
+                raise ScanIncomplete(
+                    f"一覧作成中に項目が消えたため中止: {entry.path}") from exc
+            result.append((Path(entry.path), entry.is_dir()))
+    return sorted(result, key=lambda pair: pair[0].name)
 
 
 def scan(home: Path) -> list[dict]:
@@ -251,7 +257,7 @@ def sync(home: Path, db_path: Path) -> dict:
         # 完結させる（競合時に古いスナップショットで書かないため）。
         con.execute("BEGIN IMMEDIATE")
         try:
-            result = _sync_locked(con, items, scanned, scan_error)
+            result = _sync_locked(home, con, items, scanned, scan_error)
             con.execute("COMMIT")
             return result
         except BaseException:
@@ -261,8 +267,8 @@ def sync(home: Path, db_path: Path) -> dict:
         con.close()
 
 
-def _sync_locked(con: sqlite3.Connection, items: list[dict], scanned: int,
-                 scan_error: str) -> dict:
+def _sync_locked(home: Path, con: sqlite3.Connection, items: list[dict],
+                 scanned: int, scan_error: str) -> dict:
     if not schema_ok(con):
         return {"ok": False, "reason": "DBスキーマが想定と違うため中止",
                 "scannedCount": scanned}
@@ -282,6 +288,10 @@ def _sync_locked(con: sqlite3.Connection, items: list[dict], scanned: int,
 
     if scan_error:
         return abort(scan_error)
+    for path in by_path:
+        parent = Path(path).parent
+        if not (home / parent).is_dir():
+            return abort(f"索引にある文書のディレクトリが存在しないため中止: {parent}")
     if scanned == 0 or scanned * 2 < current:
         return abort("走査件数が異常なため中止")
     for item in items:

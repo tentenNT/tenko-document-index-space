@@ -276,6 +276,49 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(len(self.rows()), 5)
         self.assertEqual(self.meta()["last_refresh_status"], "rejected")
 
+    def test_abort_when_indexed_category_dir_already_gone(self):
+        # 一覧作成前に消えていても、索引の前状態から検出して中止する。
+        self._seed_five()
+        import shutil
+        shutil.rmtree(self.home / "workspace/your_files/技術メモ")
+        result = sync(self.home, self.db)
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(self.rows()), 5)
+
+    def test_abort_when_indexed_goal_files_dir_already_gone(self):
+        self._seed_five()
+        import shutil
+        shutil.rmtree(self.home / "workspace/goals/goal-x/files")
+        result = sync(self.home, self.db)
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(self.rows()), 5)
+        self.assertEqual(self.meta()["last_refresh_status"], "rejected")
+
+    def test_listing_disappearance_is_incomplete(self):
+        # 列挙済み項目が種別判定前に消えたら、部分一覧を返さない。
+        from unittest import mock
+        write(self.home, "workspace/your_files/技術メモ/a.md", "# A\n\n段落。\n")
+
+        class GoneEntry:
+            path = str(self.home / "workspace/your_files/技術メモ")
+
+            def stat(self):
+                raise FileNotFoundError(self.path)
+
+            def is_dir(self):
+                return False
+
+        class FakeScandir:
+            def __enter__(self):
+                return iter([GoneEntry()])
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch.object(sync_index.os, "scandir", return_value=FakeScandir()):
+            with self.assertRaises(sync_index.ScanIncomplete):
+                sync_index._list_dirs(self.home / "workspace/your_files")
+
     def test_missing_db_does_not_create_file(self):
         write(self.home, "workspace/your_files/技術メモ/a.md", "# A\n\n段落。\n")
         missing = Path(self.tmp.name) / "nope.db"
