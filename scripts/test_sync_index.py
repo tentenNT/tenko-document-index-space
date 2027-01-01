@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import sync_index  # noqa: E402
 from sync_index import excerpt, sync  # noqa: E402
 
 SCHEMA = """
@@ -178,6 +179,55 @@ class SyncTest(unittest.TestCase):
         result = sync(self.home, self.db)
         self.assertFalse(result["ok"])
         self.assertEqual(len(self.rows()), 1)
+
+    def test_abort_when_root_disappears_after_precheck(self):
+        # 事前確認をすり抜けても、scan 自身が欠落を検出して中止する。
+        for i in range(3):
+            write(self.home, f"workspace/your_files/技術メモ/{i}.md", f"# {i}\n\n段落。\n")
+        write(self.home, "workspace/goals/goal-x/files/a.md", "# A\n\n段落。\n")
+        write(self.home, "workspace/goals/goal-x/files/b.md", "# B\n\n段落。\n")
+        sync(self.home, self.db)
+        self.assertEqual(len(self.rows()), 5)
+        import shutil
+        from unittest import mock
+        shutil.rmtree(self.home / "workspace/goals")
+        # 開始時の確認だけをすり抜け、走査中に欠落が判明する状況を模す。
+        real_missing = sync_index.missing_roots
+        calls = {"n": 0}
+
+        def first_call_passes(home):
+            calls["n"] += 1
+            return [] if calls["n"] == 1 else real_missing(home)
+
+        with mock.patch.object(sync_index, "missing_roots", first_call_passes):
+            result = sync(self.home, self.db)
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(self.rows()), 5)
+
+    def test_abort_when_root_disappears_during_scan(self):
+        for i in range(3):
+            write(self.home, f"workspace/your_files/技術メモ/{i}.md", f"# {i}\n\n段落。\n")
+        write(self.home, "workspace/goals/goal-x/files/a.md", "# A\n\n段落。\n")
+        write(self.home, "workspace/goals/goal-x/files/b.md", "# B\n\n段落。\n")
+        sync(self.home, self.db)
+        self.assertEqual(len(self.rows()), 5)
+        import shutil
+        from unittest import mock
+        original = sync_index.scan_file
+        removed = False
+
+        def deleting_scan_file(home, path, category):
+            nonlocal removed
+            if not removed:
+                removed = True
+                shutil.rmtree(home / "workspace/goals")
+            return original(home, path, category)
+
+        with mock.patch.object(sync_index, "scan_file", deleting_scan_file):
+            result = sync(self.home, self.db)
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(self.rows()), 5)
+        self.assertEqual(self.meta()["last_refresh_status"], "rejected")
 
     def test_missing_db_does_not_create_file(self):
         write(self.home, "workspace/your_files/技術メモ/a.md", "# A\n\n段落。\n")

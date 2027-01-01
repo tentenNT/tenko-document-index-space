@@ -133,10 +133,19 @@ def missing_roots(home: Path) -> list[str]:
     return [rel for rel in REQUIRED_ROOTS if not (home / rel).is_dir()]
 
 
+class ScanIncomplete(Exception):
+    """走査が不完全なため、部分結果を同期へ渡してはいけない状態。"""
+
+
 def scan(home: Path) -> list[dict]:
+    """対象を走査する。必須ルートの欠落や走査中の消失では
+    ScanIncomplete を送出し、部分的な一覧を返さない。"""
+    missing = missing_roots(home)
+    if missing:
+        raise ScanIncomplete(f"同期元ディレクトリが欠落しているため中止: {', '.join(missing)}")
     items: list[dict] = []
-    yf = home / "workspace" / "your_files"
-    if yf.is_dir():
+    try:
+        yf = home / "workspace" / "your_files"
         waiting = yf / WAITING_LIST_NAME
         if waiting.is_file():
             items.append(scan_file(home, waiting, WAITING_LIST_CATEGORY))
@@ -146,16 +155,20 @@ def scan(home: Path) -> list[dict]:
             for p in sorted(folder.iterdir()):
                 if p.is_file() and p.suffix.lower() == ".md" and p.name != "ドキュメント目次.md":
                     items.append(scan_file(home, p, folder.name))
-    goals = home / "workspace" / "goals"
-    if goals.is_dir():
+        goals = home / "workspace" / "goals"
         for files_dir in sorted(goals.glob("*/files")):
             if not files_dir.is_dir():
                 continue
             for p in sorted(files_dir.iterdir()):
                 if p.is_file() and p.suffix.lower() == ".md":
                     items.append(scan_file(home, p, "目標ごとのドキュメント"))
+    except OSError as exc:
+        raise ScanIncomplete(f"走査中に同期元へアクセスできなくなったため中止: {exc}") from exc
+    # 確認と走査の間に必須ルートが消えていないか、最後にもう一度確かめる。
+    missing = missing_roots(home)
+    if missing:
+        raise ScanIncomplete(f"走査中に同期元ディレクトリが消えたため中止: {', '.join(missing)}")
     return items
-
 
 
 EXPECTED_COLUMNS = {
@@ -185,8 +198,12 @@ def meta_set(con: sqlite3.Connection, key: str, value: str) -> None:
 
 def sync(home: Path, db_path: Path) -> dict:
     """同期を実行し、結果 dict を返す。ok=False は異常（索引行は無変更）。"""
-    missing = missing_roots(home)
-    items = scan(home)
+    scan_error = ""
+    try:
+        items = scan(home)
+    except ScanIncomplete as exc:
+        items = []
+        scan_error = str(exc)
     scanned = len(items)
     if not db_path.is_file():
         return {"ok": False, "reason": "索引DBが見つからないため中止",
@@ -198,7 +215,7 @@ def sync(home: Path, db_path: Path) -> dict:
         # 完結させる（競合時に古いスナップショットで書かないため）。
         con.execute("BEGIN IMMEDIATE")
         try:
-            result = _sync_locked(con, items, scanned, missing)
+            result = _sync_locked(con, items, scanned, scan_error)
             con.execute("COMMIT")
             return result
         except BaseException:
@@ -209,7 +226,7 @@ def sync(home: Path, db_path: Path) -> dict:
 
 
 def _sync_locked(con: sqlite3.Connection, items: list[dict], scanned: int,
-                 missing: list[str]) -> dict:
+                 scan_error: str) -> dict:
     if not schema_ok(con):
         return {"ok": False, "reason": "DBスキーマが想定と違うため中止",
                 "scannedCount": scanned}
@@ -227,8 +244,8 @@ def _sync_locked(con: sqlite3.Connection, items: list[dict], scanned: int,
                  f"{now} 同期中止: {reason}（走査{scanned}件／現在の索引{current}件）")
         return {"ok": False, "reason": reason, "scannedCount": scanned}
 
-    if missing:
-        return abort(f"同期元ディレクトリが欠落しているため中止: {', '.join(missing)}")
+    if scan_error:
+        return abort(scan_error)
     if scanned == 0 or scanned * 2 < current:
         return abort("走査件数が異常なため中止")
     for item in items:
