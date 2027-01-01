@@ -319,11 +319,14 @@ export function App() {
               <p className="text-sm leading-relaxed text-[var(--dim)]">
                 てんこが作ったドキュメントの一覧よ。話題ごとに分けてあるから、題名をタップすればこの中で読めるわ。新しいものは毎朝取り込むの。
               </p>
-              <WaitingCard
-                doc={waitingDoc}
-                summary={list.data?.waitingSummary ?? null}
-                onOpen={setOpenDoc}
-              />
+              {/* 検索・絞り込み中は探し物が目的のはずなので、固定カードは引っ込める。 */}
+              {query.trim() === "" && category === "すべて" && (
+                <WaitingCard
+                  doc={waitingDoc}
+                  summary={list.data?.waitingSummary ?? null}
+                  onOpen={setOpenDoc}
+                />
+              )}
               <div className="mt-4 flex items-center gap-2">
                 <input
                   aria-label="ドキュメントを検索"
