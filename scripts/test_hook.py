@@ -247,6 +247,24 @@ class HookTest(unittest.TestCase):
             FAKE_EXIT="0")
         self.assertIn("SILENT:document-index-sync-ok", result.stdout)
 
+    def test_runs_via_bash_without_execute_permission(self):
+        # 仕様はbash経由実行であり、実行権限（Gitの100755）に依存しない
+        hook_copy = Path(self.tmp.name) / "tenko-document-index-sync.sh"
+        hook_copy.write_bytes(HOOK.read_bytes())
+        hook_copy.chmod(0o644)
+        self.assertFalse(os.access(hook_copy, os.X_OK))
+        result = self.run_hook(hook=hook_copy, FAKE_EXIT="0")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("SILENT:document-index-sync-ok", result.stdout)
+
+    def test_bash_invocation_is_documented(self):
+        # 呼び出し方法の仕様が正本側の3箇所に明記されていること
+        for path in (REPO / "README.md", REPO / "SPEC.md", HOOK):
+            with self.subTest(path=path.name):
+                text = path.read_text(encoding="utf-8")
+                self.assertIn("bash", text)
+                self.assertIn("実行権限に依存しない", text)
+
 
 if __name__ == "__main__":
     unittest.main()
