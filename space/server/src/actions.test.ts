@@ -248,3 +248,24 @@ describe("貴方待ち一覧の固定表示", () => {
     expect(list.waitingSummary).toBeNull();
   });
 });
+
+describe("貴方待ち一覧の本文未取り込み", () => {
+  test("本文が空ならwaitingSummaryは0件ではなくnull", async () => {
+    const { ctx } = await setup();
+    const waiting = {
+      category: "貴方待ち",
+      title: "貴方待ち一覧",
+      description: "",
+      path: "workspace/your_files/貴方待ち一覧.md",
+      dateLabel: "",
+      content: "",
+      contentHash: "",
+    };
+    const r = await Actions.replaceIndex.handler(ctx, {
+      documents: [waiting, doc(1), doc(2), doc(3)],
+    });
+    expect(r.replaced).toBe(true);
+    const list = await Actions.listDocuments.handler(ctx, {});
+    expect(list.waitingSummary).toBeNull();
+  });
+});

@@ -16,6 +16,7 @@ const CATEGORY_ORDER = [
 
 // トップへ固定表示する貴方待ち一覧。正本はMarkdownファイル側にあり、
 // ここでは索引に取り込まれた写しを表示するだけ。
+// サーバー側 domain.ts の WAITING_LIST_PATH と同じ値を保つこと。
 const WAITING_LIST_PATH = "workspace/your_files/貴方待ち一覧.md";
 
 type WaitingSummary = ApiResponse<typeof api, "listDocuments">["waitingSummary"];
@@ -163,6 +164,11 @@ function WaitingCard({
             {summary && summary.total === 0 && (
               <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
                 今は待ちはないわ。身軽なものね。
+              </p>
+            )}
+            {!summary && (
+              <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+                本文がまだ取り込まれていないから、件数は数えられないわ。「目次を更新」を押してみてちょうだい。
               </p>
             )}
             {doc.description && (

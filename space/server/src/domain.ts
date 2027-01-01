@@ -73,13 +73,24 @@ export interface WaitingSummary {
 export function parseWaitingSummary(content: string): WaitingSummary {
   const counts = new Map<string, number>(WAITING_SECTIONS.map((name) => [name, 0]));
   let current: string | null = null;
-  let inFence = false;
+  // コードフェンスは、開始時と同じ文字かつ開始時以上の長さの行でのみ閉じる。
+  let fence: { marker: string; length: number } | null = null;
   for (const line of content.split("\n")) {
-    if (/^\s*(```|~~~)/.test(line)) {
-      inFence = !inFence;
+    const fenceLine = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceLine) {
+      const run = fenceLine[1] ?? "";
+      if (!fence) {
+        fence = { marker: run[0] ?? "", length: run.length };
+      } else if (run[0] === fence.marker && run.length >= fence.length) {
+        fence = null;
+      }
       continue;
     }
-    if (inFence) continue;
+    if (fence) continue;
+    if (/^#\s+/.test(line)) {
+      current = null;
+      continue;
+    }
     const section = line.match(/^##\s+(.+?)\s*$/);
     if (section) {
       const name = section[1] ?? "";

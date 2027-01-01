@@ -119,3 +119,28 @@ describe("parseWaitingSummary", () => {
     expect(summary.sections).toHaveLength(4);
   });
 });
+
+describe("parseWaitingSummaryの境界", () => {
+  test("フェンスは同じ文字かつ開始時以上の長さでのみ閉じる", () => {
+    const content = [
+      "## 選択待ち",
+      "````",
+      "```",
+      "### フェンスの中",
+      "~~~",
+      "### まだフェンスの中",
+      "````",
+      "### 本物",
+    ].join("\n");
+    const summary = parseWaitingSummary(content);
+    expect(summary.total).toBe(1);
+    expect(summary.sections.find((s) => s.name === "選択待ち")?.count).toBe(1);
+  });
+
+  test("H1見出しで直前の状態の節が終わる", () => {
+    const content = "## 保留\n### A\n# 別の文書\n### B\n";
+    const summary = parseWaitingSummary(content);
+    expect(summary.total).toBe(1);
+    expect(summary.sections.find((s) => s.name === "保留")?.count).toBe(1);
+  });
+});

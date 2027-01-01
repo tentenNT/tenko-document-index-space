@@ -4,6 +4,7 @@ import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import {
   MAX_CONTENT_CHARS,
+  WAITING_LIST_CATEGORY,
   WAITING_LIST_PATH,
   findDuplicatePath,
   parseWaitingSummary,
@@ -288,7 +289,7 @@ if yf.is_dir():
     # 貴方待ち一覧だけはルート直下でも例外として取り込み、トップへ固定表示する。
     waiting = yf / "貴方待ち一覧.md"
     if waiting.is_file():
-        scan_file(waiting, "貴方待ち")
+        scan_file(waiting, "${WAITING_LIST_CATEGORY}")
     for folder in sorted(yf.iterdir()):
         if not folder.is_dir() or folder.name == "proactive_messages":
             continue
@@ -386,8 +387,8 @@ export const Actions = {
         .limit(1);
       const waitingContent = waitingRows[0]?.content;
       return {
-        waitingSummary:
-          waitingContent === undefined ? null : parseWaitingSummary(waitingContent),
+        // 本文が空（メタデータのみ取り込み）のときは0件と誤表示せず null とする。
+        waitingSummary: waitingContent ? parseWaitingSummary(waitingContent) : null,
         documents: rows.map((r) => ({
           id: r.id,
           category: r.category,
