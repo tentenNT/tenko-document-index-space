@@ -73,15 +73,17 @@ export interface WaitingSummary {
 export function parseWaitingSummary(content: string): WaitingSummary {
   const counts = new Map<string, number>(WAITING_SECTIONS.map((name) => [name, 0]));
   let current: string | null = null;
-  // コードフェンスは、開始時と同じ文字かつ開始時以上の長さの行でのみ閉じる。
+  // コードフェンスは、開始時と同じ文字かつ開始時以上の長さで、
+  // 後ろが空白だけの行でのみ閉じる（文字列が付いた行は終了ではない）。
   let fence: { marker: string; length: number } | null = null;
   for (const line of content.split("\n")) {
-    const fenceLine = line.match(/^\s*(`{3,}|~{3,})/);
+    const fenceLine = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
     if (fenceLine) {
       const run = fenceLine[1] ?? "";
+      const rest = fenceLine[2] ?? "";
       if (!fence) {
         fence = { marker: run[0] ?? "", length: run.length };
-      } else if (run[0] === fence.marker && run.length >= fence.length) {
+      } else if (run[0] === fence.marker && run.length >= fence.length && rest.trim() === "") {
         fence = null;
       }
       continue;

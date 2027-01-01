@@ -144,3 +144,20 @@ describe("parseWaitingSummaryの境界", () => {
     expect(summary.sections.find((s) => s.name === "保留")?.count).toBe(1);
   });
 });
+
+describe("parseWaitingSummaryのフェンス終了", () => {
+  test("後ろに文字列が付いた行ではフェンスを閉じない", () => {
+    const content = [
+      "## 選択待ち",
+      "```markdown",
+      "### フェンスの中",
+      "```typescript",
+      "### まだフェンスの中",
+      "```  ",
+      "### 本物",
+    ].join("\n");
+    const summary = parseWaitingSummary(content);
+    expect(summary.total).toBe(1);
+    expect(summary.sections.find((s) => s.name === "選択待ち")?.count).toBe(1);
+  });
+});

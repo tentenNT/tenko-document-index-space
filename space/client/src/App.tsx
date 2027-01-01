@@ -319,11 +319,12 @@ export function App() {
               <p className="text-sm leading-relaxed text-[var(--dim)]">
                 てんこが作ったドキュメントの一覧よ。話題ごとに分けてあるから、題名をタップすればこの中で読めるわ。新しいものは毎朝取り込むの。
               </p>
-              {/* 検索・絞り込み中は探し物が目的のはずなので、固定カードは引っ込める。 */}
-              {query.trim() === "" && category === "すべて" && (
+              {/* 読み込み中・通信エラー時に未取り込みと誤表示しないよう、
+                  一覧が取得できた場合にだけ出す。検索・絞り込み中も引っ込める。 */}
+              {list.data && query.trim() === "" && category === "すべて" && (
                 <WaitingCard
                   doc={waitingDoc}
-                  summary={list.data?.waitingSummary ?? null}
+                  summary={list.data.waitingSummary}
                   onOpen={setOpenDoc}
                 />
               )}
