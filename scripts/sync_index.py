@@ -123,6 +123,16 @@ def scan_file(home: Path, path: Path, category: str) -> dict:
     }
 
 
+# 走査必須の同期元。どちらかが欠落していたら走査不完全として中止する。
+# 片方だけ見えなくなった場合、残りの件数が索引の半分以上でも
+# 欠落側の文書を誤って削除しないためである。
+REQUIRED_ROOTS = ("workspace/your_files", "workspace/goals")
+
+
+def missing_roots(home: Path) -> list[str]:
+    return [rel for rel in REQUIRED_ROOTS if not (home / rel).is_dir()]
+
+
 def scan(home: Path) -> list[dict]:
     items: list[dict] = []
     yf = home / "workspace" / "your_files"
@@ -175,6 +185,7 @@ def meta_set(con: sqlite3.Connection, key: str, value: str) -> None:
 
 def sync(home: Path, db_path: Path) -> dict:
     """同期を実行し、結果 dict を返す。ok=False は異常（索引行は無変更）。"""
+    missing = missing_roots(home)
     items = scan(home)
     scanned = len(items)
     if not db_path.is_file():
@@ -187,7 +198,7 @@ def sync(home: Path, db_path: Path) -> dict:
         # 完結させる（競合時に古いスナップショットで書かないため）。
         con.execute("BEGIN IMMEDIATE")
         try:
-            result = _sync_locked(con, items, scanned)
+            result = _sync_locked(con, items, scanned, missing)
             con.execute("COMMIT")
             return result
         except BaseException:
@@ -197,7 +208,8 @@ def sync(home: Path, db_path: Path) -> dict:
         con.close()
 
 
-def _sync_locked(con: sqlite3.Connection, items: list[dict], scanned: int) -> dict:
+def _sync_locked(con: sqlite3.Connection, items: list[dict], scanned: int,
+                 missing: list[str]) -> dict:
     if not schema_ok(con):
         return {"ok": False, "reason": "DBスキーマが想定と違うため中止",
                 "scannedCount": scanned}
@@ -215,6 +227,8 @@ def _sync_locked(con: sqlite3.Connection, items: list[dict], scanned: int) -> di
                  f"{now} 同期中止: {reason}（走査{scanned}件／現在の索引{current}件）")
         return {"ok": False, "reason": reason, "scannedCount": scanned}
 
+    if missing:
+        return abort(f"同期元ディレクトリが欠落しているため中止: {', '.join(missing)}")
     if scanned == 0 or scanned * 2 < current:
         return abort("走査件数が異常なため中止")
     for item in items:
