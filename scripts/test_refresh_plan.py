@@ -35,6 +35,14 @@ class ExcerptTest(unittest.TestCase):
         self.assertTrue(result.endswith("…"))
         self.assertLessEqual(len(result), 141)
 
+    def test_skips_multiline_html_comment(self):
+        text = "# 題名\n\n<!--\nコメントの続き\n-->\n\n本当の段落。\n"
+        self.assertEqual(excerpt(text), "本当の段落。")
+
+    def test_keeps_underscore_inside_words(self):
+        text = "# 題名\n\nfoo_bar と _強調_ を含む段落。\n"
+        self.assertEqual(excerpt(text), "foo_bar と 強調 を含む段落。")
+
     def test_empty_when_no_paragraph(self):
         self.assertEqual(excerpt("# 題名\n\n- 項目だけ\n"), "")
 
@@ -104,6 +112,11 @@ class BuildPlanTest(unittest.TestCase):
         plan = build_plan(self.home, [])
         self.assertFalse(plan["ok"])
         self.assertIn("サイズ上限", plan["reason"])
+
+    def test_goals_uppercase_extension_is_scanned(self):
+        write(self.home, "workspace/goals/goal-x/files/文書.MD", "# 文書\n\n段落。\n")
+        plan = build_plan(self.home, [])
+        self.assertEqual(plan["scannedCount"], 1)
 
     def test_removal_plan(self):
         keep = "workspace/your_files/技術メモ/残る.md"

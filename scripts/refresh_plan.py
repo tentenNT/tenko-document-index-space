@@ -34,9 +34,19 @@ def excerpt(text: str) -> str:
     Markdown の強調・リンク・コード記法は外し、長ければ切り詰める。
     """
     in_fence = False
+    in_comment = False
     paragraph: list[str] = []
     for raw in text.splitlines():
         line = raw.strip()
+        if in_comment:
+            if "-->" in line:
+                in_comment = False
+            continue
+        if line.startswith("<!--") and "-->" not in line:
+            in_comment = True
+            if paragraph:
+                break
+            continue
         if line.startswith("```") or line.startswith("~~~"):
             in_fence = not in_fence
             if paragraph:
@@ -60,7 +70,8 @@ def excerpt(text: str) -> str:
     joined = " ".join(paragraph)
     joined = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", joined)
     joined = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", joined)
-    joined = re.sub(r"(\*\*|__|\*|_|`+)", "", joined)
+    joined = re.sub(r"(\*\*|\*|`+)", "", joined)
+    joined = re.sub(r"(?<![\w])_([^_]+)_(?![\w])", r"\1", joined)
     joined = re.sub(r"\s+", " ", joined).strip()
     if len(joined) > EXCERPT_MAX_CHARS:
         joined = joined[:EXCERPT_MAX_CHARS].rstrip() + "…"
@@ -68,6 +79,19 @@ def excerpt(text: str) -> str:
 
 
 def scan_file(home: Path, path: Path, category: str) -> dict:
+    size = path.stat().st_size
+    if size > MAX_FILE_BYTES:
+        # 全文を読まず、サイズだけで中止判定へ回す。
+        return {
+            "path": str(path.relative_to(home)),
+            "category": category,
+            "title": path.stem,
+            "dateLabel": "",
+            "sha256": "",
+            "size": size,
+            "excerpt": "",
+            "file": str(path),
+        }
     data = path.read_bytes()
     head = data[:65536].decode("utf-8", errors="replace")
     title = ""
@@ -84,7 +108,7 @@ def scan_file(home: Path, path: Path, category: str) -> dict:
         "title": title,
         "dateLabel": m.group(0) if m else "",
         "sha256": hashlib.sha256(data).hexdigest(),
-        "size": len(data),
+        "size": size,
         "excerpt": excerpt(head),
         "file": str(path),
     }
@@ -107,7 +131,7 @@ def scan(home: Path) -> list[dict]:
     if goals.is_dir():
         for files_dir in sorted(goals.glob("*/files")):
             for p in sorted(files_dir.iterdir()):
-                if p.is_file() and p.suffix == ".md":
+                if p.is_file() and p.suffix.lower() == ".md":
                     items.append(scan_file(home, p, "目標ごとのドキュメント"))
     return items
 
@@ -133,11 +157,11 @@ def build_plan(home: Path, index: list[dict]) -> dict:
     by_path = {row["path"]: row.get("contentHash", "") for row in index}
     upserts: list[dict] = []
     for item in items:
+        if item["size"] > MAX_FILE_BYTES:
+            return abort(f"サイズ上限を超えるファイルがあるため中止: {item['path']}")
         known_hash = by_path.get(item["path"])
         if known_hash is not None and known_hash == item["sha256"]:
             continue
-        if item["size"] > MAX_FILE_BYTES:
-            return abort(f"サイズ上限を超えるファイルがあるため中止: {item['path']}")
         upserts.append(
             {
                 "category": item["category"],
@@ -171,8 +195,8 @@ def main() -> int:
     parser.add_argument("--index", required=True, help="索引JSON（pathとcontentHashの配列）")
     parser.add_argument("--home", default=str(Path.home()))
     args = parser.parse_args()
-    index = json.loads(Path(args.index).read_text(encoding="utf-8"))
-    plan = build_plan(Path(args.home), index)
+    index = json.loads(Path(args.index).expanduser().read_text(encoding="utf-8"))
+    plan = build_plan(Path(args.home).expanduser(), index)
     json.dump(plan, sys.stdout, ensure_ascii=False, indent=2)
     sys.stdout.write("\n")
     return 0

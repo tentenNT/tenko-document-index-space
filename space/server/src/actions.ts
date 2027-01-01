@@ -252,12 +252,12 @@ async function replaceIndexGuarded(
 export const REFRESH_TASK = `ドキュメント目次スペース（slug: dokiyumentomu-ci）の索引を差分同期してください。判断は不要です。決定的なスクリプトの計画をそのまま実行してください。本文は読まないでください。
 
 1. indexHashes アクションを引数 {} で呼び、結果の documents 配列をそのまま /tmp/document-index-hashes.json へ書き出す。
-2. 次を実行し、計画JSONを受け取る。
+2. 次を実行し、計画JSONを受け取る。スクリプトが失敗した、または出力JSONを解釈できない場合は、索引に触れず markRefreshChecked の引数 {"ok": false, "reason": "計画スクリプトが失敗したため", "scannedCount": 0} を結果として返して終了する。
    python3 ~/workspace/github/tenko-document-index-space-init/scripts/refresh_plan.py --index /tmp/document-index-hashes.json
-3. 計画の ok が false なら、索引には触れず、mark の引数をそのまま markRefreshChecked の結果として返して終了する。
+3. 計画の ok が false なら、索引には触れず、mark の引数をそのまま markRefreshChecked へ渡す結果として返して終了する。
 4. ok が true なら、upserts を upsertDocuments で投入する（1回最大5件）。各要素の category・title・description・path・dateLabel・contentHash は計画の値をそのまま使い、content は {"$file": 計画の file} とする。投入が失敗したら、それ以上進めず markRefreshChecked の引数 {"ok": false, "reason": "投入に失敗したため", "scannedCount": 計画の scannedCount} を結果として返して終了する。
 5. removals が空でなければ removeDocuments に {"paths": removals} で渡し、戻り値を確認する。refused: true や失敗の場合は成功経路へ進まず、markRefreshChecked の引数 {"ok": false, "reason": 拒否・失敗の理由, "scannedCount": 計画の scannedCount} を結果として返して終了する。
-6. すべて成功したら、mark の引数をそのまま markRefreshChecked の結果として返す。変更が何もなかった場合も同じ。`;
+6. すべて成功したら、mark の引数をそのまま markRefreshChecked へ渡す結果として返す。変更が何もなかった場合も同じ。`;
 
 export const Actions = {
   listDocuments: defineAction({
