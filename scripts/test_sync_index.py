@@ -229,6 +229,53 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(len(self.rows()), 5)
         self.assertEqual(self.meta()["last_refresh_status"], "rejected")
 
+    def _seed_five(self):
+        for i in range(3):
+            write(self.home, f"workspace/your_files/技術メモ/{i}.md", f"# {i}\n\n段落。\n")
+        write(self.home, "workspace/goals/goal-x/files/a.md", "# A\n\n段落。\n")
+        write(self.home, "workspace/goals/goal-x/files/b.md", "# B\n\n段落。\n")
+        sync(self.home, self.db)
+        self.assertEqual(len(self.rows()), 5)
+
+    def test_abort_when_category_dir_disappears_during_scan(self):
+        self._seed_five()
+        import shutil
+        from unittest import mock
+        original = sync_index.scan_file
+        removed = False
+
+        def deleting_scan_file(home, path, category):
+            nonlocal removed
+            if not removed:
+                removed = True
+                shutil.rmtree(home / "workspace/your_files/技術メモ")
+            return original(home, path, category)
+
+        with mock.patch.object(sync_index, "scan_file", deleting_scan_file):
+            result = sync(self.home, self.db)
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(self.rows()), 5)
+
+    def test_abort_when_goal_files_dir_disappears_during_scan(self):
+        self._seed_five()
+        import shutil
+        from unittest import mock
+        original = sync_index.scan_file
+        removed = False
+
+        def deleting_scan_file(home, path, category):
+            nonlocal removed
+            if not removed:
+                removed = True
+                shutil.rmtree(home / "workspace/goals/goal-x/files")
+            return original(home, path, category)
+
+        with mock.patch.object(sync_index, "scan_file", deleting_scan_file):
+            result = sync(self.home, self.db)
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(self.rows()), 5)
+        self.assertEqual(self.meta()["last_refresh_status"], "rejected")
+
     def test_missing_db_does_not_create_file(self):
         write(self.home, "workspace/your_files/技術メモ/a.md", "# A\n\n段落。\n")
         missing = Path(self.tmp.name) / "nope.db"

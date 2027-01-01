@@ -16,6 +16,7 @@ sort_order は使わない。
 
 import argparse
 import hashlib
+import os
 import json
 import re
 import sqlite3
@@ -137,31 +138,66 @@ class ScanIncomplete(Exception):
     """走査が不完全なため、部分結果を同期へ渡してはいけない状態。"""
 
 
+def _list_dirs(path: Path) -> list[tuple[Path, bool]]:
+    """直下の項目を (パス, 列挙時点でディレクトリだったか) で返す。
+
+    列挙時点の種別を保持することで、最初から通常ファイルだった項目と、
+    走査中に消失したディレクトリを区別できる。
+    """
+    with os.scandir(path) as entries:
+        return sorted(
+            ((Path(entry.path), entry.is_dir()) for entry in entries),
+            key=lambda pair: pair[0].name,
+        )
+
+
 def scan(home: Path) -> list[dict]:
-    """対象を走査する。必須ルートの欠落や走査中の消失では
-    ScanIncomplete を送出し、部分的な一覧を返さない。"""
+    """対象を走査する。必須ルートや対象ディレクトリの欠落・走査中の
+    消失では ScanIncomplete を送出し、部分的な一覧を返さない。"""
     missing = missing_roots(home)
     if missing:
         raise ScanIncomplete(f"同期元ディレクトリが欠落しているため中止: {', '.join(missing)}")
     items: list[dict] = []
     try:
         yf = home / "workspace" / "your_files"
+        goals = home / "workspace" / "goals"
+        # 対象ディレクトリの一覧を走査開始時点で固定する。後で消えたものは
+        # 「最初から無い任意のディレクトリ」と区別して中止できる。
+        category_dirs = [
+            folder for folder, was_dir in _list_dirs(yf)
+            if was_dir and folder.name != "proactive_messages"
+        ]
+        files_dirs: list[Path] = []
+        for goal_dir, was_dir in _list_dirs(goals):
+            if not was_dir:
+                continue
+            files_dir = goal_dir / "files"
+            # 最初から無い、または通常ファイルの files は対象外として許容する。
+            if files_dir.is_dir():
+                files_dirs.append(files_dir)
+
+        def require_dir(path: Path) -> None:
+            if not path.is_dir():
+                raise ScanIncomplete(
+                    f"走査中に対象ディレクトリが消えたため中止: {path.relative_to(home)}")
+
         waiting = yf / WAITING_LIST_NAME
         if waiting.is_file():
             items.append(scan_file(home, waiting, WAITING_LIST_CATEGORY))
-        for folder in sorted(yf.iterdir()):
-            if not folder.is_dir() or folder.name == "proactive_messages":
-                continue
+        for folder in category_dirs:
+            require_dir(folder)
             for p in sorted(folder.iterdir()):
                 if p.is_file() and p.suffix.lower() == ".md" and p.name != "ドキュメント目次.md":
                     items.append(scan_file(home, p, folder.name))
-        goals = home / "workspace" / "goals"
-        for files_dir in sorted(goals.glob("*/files")):
-            if not files_dir.is_dir():
-                continue
+            require_dir(folder)
+        for files_dir in files_dirs:
+            require_dir(files_dir)
             for p in sorted(files_dir.iterdir()):
                 if p.is_file() and p.suffix.lower() == ".md":
                     items.append(scan_file(home, p, "目標ごとのドキュメント"))
+            require_dir(files_dir)
+    except ScanIncomplete:
+        raise
     except OSError as exc:
         raise ScanIncomplete(f"走査中に同期元へアクセスできなくなったため中止: {exc}") from exc
     # 確認と走査の間に必須ルートが消えていないか、最後にもう一度確かめる。
