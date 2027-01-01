@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
 import { Markdown } from "./markdown";
@@ -168,7 +168,7 @@ function WaitingCard({
             )}
             {!summary && (
               <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
-                本文がまだ取り込まれていないから、件数は数えられないわ。次の自動同期を待ってちょうだい。
+                本文がまだ取り込まれていないから、件数は数えられないわ。「目次を更新」を押してみてちょうだい。
               </p>
             )}
             {doc.description && (
@@ -177,7 +177,7 @@ function WaitingCard({
           </>
         ) : (
           <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
-            まだ目次に取り込まれていないわ。次の自動同期を待ってちょうだい。
+            まだ目次に取り込まれていないわ。「目次を更新」を押すか、明朝の自動更新を待ってちょうだい。
           </p>
         )}
       </div>
@@ -219,7 +219,7 @@ function Reader({ doc, onBack }: { doc: Doc; onBack: () => void }) {
           <div className="py-6 text-center">
             <p className="font-mincho text-lg font-bold">{doc.title}</p>
             <p className="mx-auto mt-3 max-w-md text-sm leading-relaxed text-[var(--dim)]">
-              本文はまだ取り込まれていないわ。次の自動同期を待ってちょうだい。急ぐなら、ライブラリのドキュメント一覧か、System filesのフォルダ表示から直接開けるわ。
+              本文はまだ取り込まれていないわ。目次の「目次を更新」を押すか、明朝の自動更新を待ってちょうだい。急ぐなら、ライブラリのドキュメント一覧か、System filesのフォルダ表示から直接開けるわ。
             </p>
           </div>
         )}
@@ -246,11 +246,24 @@ function Reader({ doc, onBack }: { doc: Doc; onBack: () => void }) {
 }
 
 export function App() {
+  const queryClient = useQueryClient();
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<string>("すべて");
+  const [notice, setNotice] = useState("");
   const [openDoc, setOpenDoc] = useState<Doc | null>(null);
 
   const list = useQuery({ queryKey: ["documents"], queryFn: () => api.listDocuments({}) });
+  const refresh = useMutation({
+    mutationFn: () => api.requestRefresh({}),
+    onSuccess: (r) =>
+      setNotice(
+        r.started
+          ? "てんこに目次の更新を頼んだわ。少し待ってから開き直してちょうだい。"
+          : "更新の依頼が届かなかったみたい。もう一度試してちょうだい。",
+      ),
+    onError: () => setNotice("更新の依頼に失敗したわ。時間をおいて試してちょうだい。"),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["documents"] }),
+  });
 
   const documents = useMemo(() => list.data?.documents ?? [], [list.data]);
   // 貴方待ち一覧はトップ固定とし、話題一覧・絞り込み・検索からは外す。
@@ -304,7 +317,7 @@ export function App() {
           <>
             <header className="pt-6 pb-4">
               <p className="text-sm leading-relaxed text-[var(--dim)]">
-                てんこが作ったドキュメントの一覧よ。話題ごとに分けてあるから、題名をタップすればこの中で読めるわ。新しいものは自動で取り込むの。
+                てんこが作ったドキュメントの一覧よ。話題ごとに分けてあるから、題名をタップすればこの中で読めるわ。新しいものは毎朝取り込むの。
               </p>
               {/* 読み込み中・通信エラー時に未取り込みと誤表示しないよう、
                   一覧が取得できた場合にだけ出す。検索・絞り込み中も引っ込める。 */}
@@ -324,7 +337,20 @@ export function App() {
                   placeholder="題名や話題で探す…"
                   className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 text-base outline-none placeholder:text-[var(--dim)] focus:border-[var(--accent)]"
                 />
+                <button
+                  type="button"
+                  onClick={() => refresh.mutate()}
+                  disabled={refresh.isPending}
+                  className="shrink-0 rounded-xl bg-[var(--accent)] px-4 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-50"
+                >
+                  {refresh.isPending ? "依頼中…" : "目次を更新"}
+                </button>
               </div>
+              {notice && (
+                <p role="status" className="mt-2.5 text-sm text-[var(--accent)]">
+                  {notice}
+                </p>
+              )}
               <div className="mt-3.5 flex flex-wrap gap-1.5" role="group" aria-label="話題で絞り込む">
                 {["すべて", ...categories].map((name) => (
                   <button
@@ -353,6 +379,14 @@ export function App() {
             {list.data && documents.length === 0 && (
               <div className="py-10 text-center">
                 <p className="text-sm text-[var(--dim)]">まだ目次に何も載っていないわ。</p>
+                <button
+                  type="button"
+                  onClick={() => refresh.mutate()}
+                  disabled={refresh.isPending}
+                  className="mt-3 rounded-xl bg-[var(--accent)] px-4 text-sm font-semibold text-[var(--on-accent)] disabled:opacity-50"
+                >
+                  ドキュメントを取り込む
+                </button>
               </div>
             )}
             {list.data && documents.length > 0 && grouped.length === 0 && (
