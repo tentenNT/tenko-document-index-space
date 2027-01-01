@@ -131,6 +131,12 @@ describe("P1: 削除拒否を成功扱いにしない", () => {
     expect(REFRESH_TASK).toContain("すべての投入と削除が成功した場合にだけ");
     expect(REFRESH_TASK).toContain("1,500,000 バイトを超える");
   });
+
+  test("REFRESH_TASKが貴方待ち一覧だけをルート直下の例外として指示している", () => {
+    expect(REFRESH_TASK).toContain('waiting = yf / "貴方待ち一覧.md"');
+    expect(REFRESH_TASK).toContain('scan_file(waiting, "貴方待ち")');
+    expect(REFRESH_TASK).toContain("それ以外のルート直下の .md は対象外");
+  });
 });
 
 describe("P2: path重複の拒否", () => {
@@ -203,5 +209,42 @@ describe("P2: 本文サイズ上限超過時の保全", () => {
     const list = await Actions.listDocuments.handler(ctx, {});
     expect(list.documents).toHaveLength(4);
     expect(list.documents.every((d: any) => d.hasContent)).toBe(true);
+  });
+});
+
+describe("貴方待ち一覧の固定表示", () => {
+  test("listDocumentsが状態別件数を返し、本文は含めない", async () => {
+    const { ctx } = await setup();
+    const waiting = {
+      category: "貴方待ち",
+      title: "貴方待ち一覧",
+      description: "",
+      path: "workspace/your_files/貴方待ち一覧.md",
+      dateLabel: "",
+      content: "# 貴方待ち一覧\n## 選択待ち\n### A\n### B\n## 保留\n### C\n",
+      contentHash: "",
+    };
+    const r = await Actions.replaceIndex.handler(ctx, {
+      documents: [waiting, doc(1), doc(2), doc(3)],
+    });
+    expect(r.replaced).toBe(true);
+    const list = await Actions.listDocuments.handler(ctx, {});
+    expect(list.waitingSummary).toEqual({
+      total: 3,
+      sections: [
+        { name: "選択待ち", count: 2 },
+        { name: "決定待ち", count: 0 },
+        { name: "確認待ち", count: 0 },
+        { name: "保留", count: 1 },
+      ],
+    });
+    expect(JSON.stringify(list.documents)).not.toContain("### A");
+  });
+
+  test("貴方待ち一覧が未取り込みならwaitingSummaryはnull", async () => {
+    const { ctx } = await setup();
+    await seed4(ctx);
+    const list = await Actions.listDocuments.handler(ctx, {});
+    expect(list.waitingSummary).toBeNull();
   });
 });

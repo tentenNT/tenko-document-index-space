@@ -4,7 +4,9 @@ import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import {
   MAX_CONTENT_CHARS,
+  WAITING_LIST_PATH,
   findDuplicatePath,
+  parseWaitingSummary,
   removalWouldBreachGuard,
   validateReplacement,
 } from "./domain";
@@ -283,6 +285,10 @@ def scan_file(p, category):
 
 yf = home / "workspace" / "your_files"
 if yf.is_dir():
+    # 貴方待ち一覧だけはルート直下でも例外として取り込み、トップへ固定表示する。
+    waiting = yf / "貴方待ち一覧.md"
+    if waiting.is_file():
+        scan_file(waiting, "貴方待ち")
     for folder in sorted(yf.iterdir()):
         if not folder.is_dir() or folder.name == "proactive_messages":
             continue
@@ -302,7 +308,7 @@ for it in items:
 print("TOTAL", len(items))
 PY
 
-対象はスクリプトの通り: ~/workspace/your_files/ の話題フォルダ内の .md（proactive_messages 配下と旧索引「ドキュメント目次.md」は除く）、~/workspace/goals/*/files/ 直下の .md（hidden_files と .py 等のコードファイルは除く）。画像は目次の対象外で、走査にも件数にも含めない。
+対象はスクリプトの通り: ~/workspace/your_files/ の話題フォルダ内の .md（proactive_messages 配下と旧索引「ドキュメント目次.md」は除く）、~/workspace/goals/*/files/ 直下の .md（hidden_files と .py 等のコードファイルは除く）。例外として、ルート直下の「貴方待ち一覧.md」だけは分類「貴方待ち」で取り込み、トップへ固定表示する。それ以外のルート直下の .md は対象外。画像は目次の対象外で、走査にも件数にも含めない。
 
 2. listDocuments アクションを引数 {} で呼び、現在の索引（path・contentHash・title・description 等。本文は含まれない）を取得する。
 
@@ -337,6 +343,13 @@ export const Actions = {
     request: z.object({}),
     response: z.object({
       documents: z.array(documentOut),
+      // 貴方待ち一覧の状態別件数。本文は含めず、未取り込みなら null。
+      waitingSummary: z
+        .object({
+          total: z.number(),
+          sections: z.array(z.object({ name: z.string(), count: z.number() })),
+        })
+        .nullable(),
       lastRefreshedAt: z.string().nullable(),
       lastCheckedAt: z.string().nullable(),
       lastRefreshRejected: z.string().nullable(),
@@ -363,7 +376,18 @@ export const Actions = {
         .orderBy(asc(schema.documents.sortOrder), asc(schema.documents.id));
       const metaRows = await db.select().from(schema.meta);
       const meta = new Map(metaRows.map((r) => [r.key, r.value]));
+      // 貴方待ち一覧の本文だけを読み、状態別件数を数える（他の本文は読まない）。
+      const waitingRows = await db
+        .select({ content: schema.documents.content })
+        .from(schema.documents)
+        .where(
+          and(eq(schema.documents.path, WAITING_LIST_PATH), eq(schema.documents.staged, 0)),
+        )
+        .limit(1);
+      const waitingContent = waitingRows[0]?.content;
       return {
+        waitingSummary:
+          waitingContent === undefined ? null : parseWaitingSummary(waitingContent),
         documents: rows.map((r) => ({
           id: r.id,
           category: r.category,
