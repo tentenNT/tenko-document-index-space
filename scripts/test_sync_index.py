@@ -132,6 +132,24 @@ class SyncTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(self.rows(), [])
 
+    def test_missing_db_does_not_create_file(self):
+        write(self.home, "workspace/your_files/技術メモ/a.md", "# A\n\n段落。\n")
+        missing = Path(self.tmp.name) / "nope.db"
+        result = sync(self.home, missing)
+        self.assertFalse(result["ok"])
+        self.assertFalse(missing.exists())
+
+    def test_success_clears_rejection(self):
+        write(self.home, "workspace/your_files/技術メモ/a.md", "# A\n\n段落。\n")
+        sync(self.home, self.db)
+        con = sqlite3.connect(self.db)
+        con.execute("INSERT INTO meta(key, value) VALUES('last_refresh_rejected', 'old') "
+                    "ON CONFLICT(key) DO UPDATE SET value='old'")
+        con.commit()
+        con.close()
+        sync(self.home, self.db)
+        self.assertEqual(self.meta()["last_refresh_rejected"], "")
+
     def test_waiting_list_root_exception_and_exclusions(self):
         write(self.home, "workspace/your_files/貴方待ち一覧.md", "# 貴方待ち一覧\n\n段落。\n")
         write(self.home, "workspace/your_files/通常.md", "# 通常\n\n段落。\n")

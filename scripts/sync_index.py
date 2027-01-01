@@ -132,6 +132,8 @@ def scan(home: Path) -> list[dict]:
     goals = home / "workspace" / "goals"
     if goals.is_dir():
         for files_dir in sorted(goals.glob("*/files")):
+            if not files_dir.is_dir():
+                continue
             for p in sorted(files_dir.iterdir()):
                 if p.is_file() and p.suffix.lower() == ".md":
                     items.append(scan_file(home, p, "目標ごとのドキュメント"))
@@ -168,76 +170,93 @@ def sync(home: Path, db_path: Path) -> dict:
     """同期を実行し、結果 dict を返す。ok=False は異常（索引行は無変更）。"""
     items = scan(home)
     scanned = len(items)
-    con = sqlite3.connect(db_path, timeout=30)
+    if not db_path.is_file():
+        return {"ok": False, "reason": "索引DBが見つからないため中止",
+                "scannedCount": scanned}
+    con = sqlite3.connect(db_path, timeout=30, isolation_level=None)
     con.execute("PRAGMA busy_timeout = 30000")
     try:
-        if not schema_ok(con):
-            return {"ok": False, "reason": "DBスキーマが想定と違うため中止",
-                    "scannedCount": scanned}
-        rows = con.execute(
-            "SELECT path, content_hash FROM documents WHERE staged = 0"
-        ).fetchall()
-        by_path = {path: h for path, h in rows}
-        current = len(by_path)
-        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-        def abort(reason: str) -> dict:
-            with con:
-                meta_set(con, "last_checked_at", now)
-                meta_set(con, "last_refresh_status", "rejected")
-                meta_set(con, "last_refresh_rejected",
-                         f"{now} 同期中止: {reason}（走査{scanned}件／現在の索引{current}件）")
-            return {"ok": False, "reason": reason, "scannedCount": scanned}
-
-        if scanned == 0 or scanned * 2 < current:
-            return abort("走査件数が異常なため中止")
-        for item in items:
-            if item["size"] > MAX_FILE_BYTES:
-                return abort(f"サイズ上限を超えるファイルがあるため中止: {item['path']}")
-
-        upserts = [it for it in items if by_path.get(it["path"]) != it["sha256"]]
-        scanned_paths = {it["path"] for it in items}
-        removals = [p for p in by_path if p not in scanned_paths]
-        if current - len(removals) < current / 2:
-            return abort("削除で索引が半分未満になるため中止")
-
-        # 投入前に本文を読み、走査時ハッシュと一致することを確かめる。
-        bodies: dict[str, str] = {}
-        for item in upserts:
-            data = Path(item["file"]).read_bytes()
-            if hashlib.sha256(data).hexdigest() != item["sha256"]:
-                return abort(f"走査後にファイルが変わったため中止: {item['path']}")
-            bodies[item["path"]] = data.decode("utf-8", errors="replace")
-
-        with con:
-            con.execute("BEGIN IMMEDIATE")
-            for item in upserts:
-                if item["path"] in by_path:
-                    con.execute(
-                        "UPDATE documents SET category=?, title=?, date_label=?, "
-                        "content=?, content_hash=? WHERE path=? AND staged=0",
-                        (item["category"], item["title"], item["dateLabel"],
-                         bodies[item["path"]], item["sha256"], item["path"]),
-                    )
-                else:
-                    con.execute(
-                        "INSERT INTO documents(category, title, description, path, "
-                        "date_label, sort_order, content, staged, content_hash) "
-                        "VALUES(?, ?, ?, ?, ?, 0, ?, 0, ?)",
-                        (item["category"], item["title"], item["excerpt"],
-                         item["path"], item["dateLabel"], bodies[item["path"]],
-                         item["sha256"]),
-                    )
-            for path in removals:
-                con.execute("DELETE FROM documents WHERE path=? AND staged=0", (path,))
-            meta_set(con, "last_checked_at", now)
-            meta_set(con, "last_refresh_status", "ok")
-            if upserts or removals:
-                meta_set(con, "last_refreshed_at", now)
-        return {"ok": True, "reason": "", "scannedCount": scanned,
-                "upserted": len(upserts), "removed": len(removals)}
+        # 書き込みロックを先に取り、その中で現状読み・安全判定・適用まで
+        # 完結させる（競合時に古いスナップショットで書かないため）。
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            result = _sync_locked(con, items, scanned)
+            con.execute("COMMIT")
+            return result
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise
     finally:
         con.close()
+
+
+def _sync_locked(con: sqlite3.Connection, items: list[dict], scanned: int) -> dict:
+    if not schema_ok(con):
+        return {"ok": False, "reason": "DBスキーマが想定と違うため中止",
+                "scannedCount": scanned}
+    rows = con.execute(
+        "SELECT path, content_hash FROM documents WHERE staged = 0"
+    ).fetchall()
+    by_path = {path: h for path, h in rows}
+    current = len(by_path)
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def abort(reason: str) -> dict:
+        meta_set(con, "last_checked_at", now)
+        meta_set(con, "last_refresh_status", "rejected")
+        meta_set(con, "last_refresh_rejected",
+                 f"{now} 同期中止: {reason}（走査{scanned}件／現在の索引{current}件）")
+        return {"ok": False, "reason": reason, "scannedCount": scanned}
+
+    if scanned == 0 or scanned * 2 < current:
+        return abort("走査件数が異常なため中止")
+    for item in items:
+        if item["size"] > MAX_FILE_BYTES:
+            return abort(f"サイズ上限を超えるファイルがあるため中止: {item['path']}")
+
+    upserts = [it for it in items if by_path.get(it["path"]) != it["sha256"]]
+    scanned_paths = {it["path"] for it in items}
+    removals = [p for p in by_path if p not in scanned_paths]
+    if current - len(removals) < current / 2:
+        return abort("削除で索引が半分未満になるため中止")
+
+    # 投入前に本文を読み、走査時ハッシュと一致することを確かめる。
+    bodies: dict[str, str] = {}
+    for item in upserts:
+        path = Path(item["file"])
+        if path.stat().st_size > MAX_FILE_BYTES:
+            return abort(f"サイズ上限を超えるファイルがあるため中止: {item['path']}")
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != item["sha256"]:
+            return abort(f"走査後にファイルが変わったため中止: {item['path']}")
+        bodies[item["path"]] = data.decode("utf-8", errors="replace")
+
+    for item in upserts:
+        if item["path"] in by_path:
+            con.execute(
+                "UPDATE documents SET category=?, title=?, date_label=?, "
+                "content=?, content_hash=? WHERE path=? AND staged=0",
+                (item["category"], item["title"], item["dateLabel"],
+                 bodies[item["path"]], item["sha256"], item["path"]),
+            )
+        else:
+            con.execute(
+                "INSERT INTO documents(category, title, description, path, "
+                "date_label, sort_order, content, staged, content_hash) "
+                "VALUES(?, ?, ?, ?, ?, 0, ?, 0, ?)",
+                (item["category"], item["title"], item["excerpt"],
+                 item["path"], item["dateLabel"], bodies[item["path"]],
+                 item["sha256"]),
+            )
+    for path in removals:
+        con.execute("DELETE FROM documents WHERE path=? AND staged=0", (path,))
+    meta_set(con, "last_checked_at", now)
+    meta_set(con, "last_refresh_status", "ok")
+    meta_set(con, "last_refresh_rejected", "")
+    if upserts or removals:
+        meta_set(con, "last_refreshed_at", now)
+    return {"ok": True, "reason": "", "scannedCount": scanned,
+            "upserted": len(upserts), "removed": len(removals)}
 
 
 def main() -> int:

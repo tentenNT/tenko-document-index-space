@@ -43,6 +43,7 @@ export const Actions = {
       lastRefreshedAt: z.string().nullable(),
       lastCheckedAt: z.string().nullable(),
       lastRefreshRejected: z.string().nullable(),
+      lastRefreshStatus: z.string().nullable(),
     }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
@@ -95,7 +96,8 @@ export const Actions = {
         })),
         lastRefreshedAt: meta.get("last_refreshed_at") ?? null,
         lastCheckedAt: meta.get("last_checked_at") ?? null,
-        lastRefreshRejected: meta.get("last_refresh_rejected") ?? null,
+        lastRefreshRejected: meta.get("last_refresh_rejected") || null,
+        lastRefreshStatus: meta.get("last_refresh_status") ?? null,
       };
     },
   }),
