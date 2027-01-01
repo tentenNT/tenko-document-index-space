@@ -35,7 +35,7 @@ def excerpt(text: str) -> str:
     見出し・空行・リスト・引用・表・コードフェンス・HTMLコメントは飛ばす。
     Markdown の強調・リンク・コード記法は外し、長ければ切り詰める。
     """
-    in_fence = False
+    fence: tuple[str, int] | None = None
     in_comment = False
     paragraph: list[str] = []
     for raw in text.splitlines():
@@ -49,12 +49,19 @@ def excerpt(text: str) -> str:
             if paragraph:
                 break
             continue
-        if line.startswith("```") or line.startswith("~~~"):
-            in_fence = not in_fence
-            if paragraph:
-                break
+        fence_line = re.match(r"^(`{3,}|~{3,})(.*)$", line)
+        if fence_line:
+            run, rest = fence_line.group(1), fence_line.group(2)
+            if fence is None:
+                fence = (run[0], len(run))
+                if paragraph:
+                    break
+                continue
+            # 同じ文字種かつ開始時以上の長さで、後ろが空白のみの場合にだけ閉じる。
+            if run[0] == fence[0] and len(run) >= fence[1] and not rest.strip():
+                fence = None
             continue
-        if in_fence:
+        if fence is not None:
             continue
         if not line:
             if paragraph:

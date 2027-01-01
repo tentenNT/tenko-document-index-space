@@ -37,6 +37,19 @@ class ExcerptTest(unittest.TestCase):
         text = "# 題名\n\n<!--\nコメントの続き\n-->\n\n本当の段落。\n"
         self.assertEqual(excerpt(text), "本当の段落。")
 
+    def test_fence_other_marker_does_not_close(self):
+        text = "# 題名\n\n```\nコード\n~~~\nまだコード\n```\n\n本当の段落。\n"
+        self.assertEqual(excerpt(text), "本当の段落。")
+
+    def test_fence_shorter_or_trailing_text_does_not_close(self):
+        text = ("# 題名\n\n~~~~\nコード\n~~~\nまだコード\n~~~~ 終わり\n"
+                "まだコード\n~~~~\n\n本当の段落。\n")
+        self.assertEqual(excerpt(text), "本当の段落。")
+
+    def test_fence_longer_closing_closes(self):
+        text = "# 題名\n\n~~~\nコード\n~~~~~  \n\n本当の段落。\n"
+        self.assertEqual(excerpt(text), "本当の段落。")
+
     def test_keeps_underscore_inside_words(self):
         self.assertEqual(excerpt("# 題名\n\nfoo_bar と _強調_。\n"),
                          "foo_bar と 強調。")
@@ -131,6 +144,13 @@ class SyncTest(unittest.TestCase):
         result = sync(self.home, self.db)
         self.assertFalse(result["ok"])
         self.assertEqual(self.rows(), [])
+
+    def test_goals_files_as_regular_file_is_skipped(self):
+        write(self.home, "workspace/your_files/技術メモ/a.md", "# A\n\n段落。\n")
+        write(self.home, "workspace/goals/goal-x/files", "通常ファイル")
+        result = sync(self.home, self.db)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["scannedCount"], 1)
 
     def test_missing_db_does_not_create_file(self):
         write(self.home, "workspace/your_files/技術メモ/a.md", "# A\n\n段落。\n")
