@@ -4,7 +4,6 @@ import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import {
   MAX_CONTENT_CHARS,
-  WAITING_LIST_CATEGORY,
   WAITING_LIST_PATH,
   findDuplicatePath,
   parseWaitingSummary,
@@ -250,92 +249,15 @@ async function replaceIndexGuarded(
   return { replaced: true, count: docs.length, reason: "" };
 }
 
-export const REFRESH_TASK = `ドキュメント目次スペース（slug: dokiyumentomu-ci）の索引を、現在のワークスペースの実ファイルと差分同期してください。
+export const REFRESH_TASK = `ドキュメント目次スペース（slug: dokiyumentomu-ci）の索引を差分同期してください。判断は不要です。決定的なスクリプトの計画をそのまま実行してください。本文は読まないでください。
 
-最重要: 変更のないドキュメントの本文は絶対に読まないこと。巨大なドキュメントでも、更新のたびに本文を読み直してトークンを消費しないための仕様です。本文に触れるのは新規・変更されたファイルだけ、それも説明文のために先頭約2,000字までです。本文の投入は $file 方式で、モデル出力を経由させません。
-
-手順:
-1. まず exec で次のスクリプトを実行し、メタデータだけを取得する（本文は出力されない。cat やファイル読み取りで本文を読まないこと）。
-
-python3 - <<'PY'
-import hashlib, json, re
-from pathlib import Path
-
-home = Path.home()
-items = []
-
-def scan_file(p, category):
-    data = p.read_bytes()
-    title = ""
-    text = data[:65536].decode("utf-8", errors="replace")
-    for line in text.splitlines()[:100]:
-        if line.startswith("# "):
-            title = line[2:].strip()
-            break
-    if not title:
-        title = p.stem
-    m = re.search(r"\\d{4}-\\d{2}-\\d{2}", p.name)
-    items.append({
-        "path": str(p.relative_to(home)),
-        "category": category,
-        "title": title,
-        "dateLabel": m.group(0) if m else "",
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "size": len(data),
-    })
-
-yf = home / "workspace" / "your_files"
-if yf.is_dir():
-    # 貴方待ち一覧だけはルート直下でも例外として取り込み、トップへ固定表示する。
-    waiting = yf / "貴方待ち一覧.md"
-    if waiting.is_file():
-        scan_file(waiting, "${WAITING_LIST_CATEGORY}")
-    for folder in sorted(yf.iterdir()):
-        if not folder.is_dir() or folder.name == "proactive_messages":
-            continue
-        for p in sorted(folder.iterdir()):
-            if p.is_file() and p.suffix.lower() == ".md" and p.name != "ドキュメント目次.md":
-                scan_file(p, folder.name)
-
-goals = home / "workspace" / "goals"
-if goals.is_dir():
-    for files_dir in sorted(goals.glob("*/files")):
-        for p in sorted(files_dir.iterdir()):
-            if p.is_file() and p.suffix == ".md":
-                scan_file(p, "目標ごとのドキュメント")
-
-for it in items:
-    print(json.dumps(it, ensure_ascii=False))
-print("TOTAL", len(items))
-PY
-
-対象はスクリプトの通り: ~/workspace/your_files/ の話題フォルダ内の .md（proactive_messages 配下と旧索引「ドキュメント目次.md」は除く）、~/workspace/goals/*/files/ 直下の .md（hidden_files と .py 等のコードファイルは除く）。例外として、ルート直下の「貴方待ち一覧.md」だけは分類「貴方待ち」で取り込み、トップへ固定表示する。それ以外のルート直下の .md は対象外。画像は目次の対象外で、走査にも件数にも含めない。
-
-2. listDocuments アクションを引数 {} で呼び、現在の索引（path・contentHash・title・description 等。本文は含まれない）を取得する。
-
-3. 安全確認: スクリプトの取得件数が0件、または現在の索引件数の半分未満なら、走査が壊れているとみなして索引には一切触れず、markRefreshChecked の引数 {"ok": false, "reason": "走査件数が異常なため中止", "scannedCount": 取得件数} を結果として返して終了する。
-
-4. path ごとにスクリプトの sha256 と索引の contentHash を比較する。
-- 一致: 変更なし。何もしない。本文も説明も保存済みのまま。ファイルを開かないこと。
-- 索引にない path: 新規。
-- ハッシュ不一致（contentHash が空の場合も含む）: 変更あり。
-- 索引にあってスクリプト結果にない path: 削除されたファイル。
-
-5. 投入前の安全確認（ここで中止する場合は索引に一切触れず、markRefreshChecked の引数 {"ok": false, "reason": 理由, "scannedCount": 取得件数} を結果として返して終了する。ok: true は絶対に返さない）:
-- 新規・変更ありのファイルに 1,500,000 バイトを超えるものがある場合。本文は base64 化して送るため、それ以上は content の上限（2,000,000文字）を超えて投入できない。既存本文を保持したまま、サイズ超過を明示的な失敗として記録する。
-- 削除対象の件数が多く、削除後の索引が現在の索引件数の半分未満になる場合。removeDocuments の安全装置で拒否される削除を、成功扱いにしないためである。
-
-6. 新規・変更ありのファイルだけを upsertDocuments で投入する（1回最大5件、100KBを超えるファイルは単独で送る）。upsertDocuments が失敗したら、それ以上進めず markRefreshChecked の引数 {"ok": false, "reason": "投入に失敗したため", "scannedCount": 取得件数} を結果として返して終了する。
-- category・title・dateLabel: スクリプトの結果を使う。title がファイル名由来（見出しがなかった）場合は、先頭を読んだついでに適切な題名に直してよい。
-- description: 新規ファイルは先頭約2,000字までだけ読んで一文で書く（goals 配下は、どの目標のものかも分かるように）。変更ファイルは listDocuments の既存 description を再利用し、内容と合わなくなった場合だけ先頭約2,000字を読んで書き直す。
-- content: {"$file": "絶対パス"} の形で渡す（ランタイムがファイルのバイト列を base64 で送り、サーバー側で復号される）。本文を自分の出力に書き写さないこと。
-- contentHash: スクリプトの sha256 をそのまま渡す。
-
-7. 削除されたファイルがあれば removeDocuments に {"paths": [削除されたpath...]} で渡し、戻り値を必ず確認する。refused: true の場合やアクション自体が失敗した場合は、成功経路へ進まず markRefreshChecked の引数 {"ok": false, "reason": 拒否・失敗の理由, "scannedCount": 取得件数} を結果として返して終了する。既存索引は保持されたまま、同期失敗として記録される。
-
-8. すべての投入と削除が成功した場合にだけ、最後に markRefreshChecked の引数 {"ok": true, "scannedCount": 取得件数} を結果として返す。変更が何もなかった場合も同じで、その場合は索引には触れず最終確認時刻だけが記録される。
-
-ドキュメントのファイル名は原則として日本語（題名を基にし、日付が要るものは -YYYY-MM-DD 付き、固有名詞は元の表記のまま）。2026-12-21に既存ファイルも日本語名へリネーム済みなので、path は必ずスクリプトが出力した現在の実ファイル名のまま使うこと。旧い英字名を推測で書かないこと。実在するファイルだけを載せ、推測で項目を作らないこと。`;
+1. indexHashes アクションを引数 {} で呼び、結果の documents 配列をそのまま /tmp/document-index-hashes.json へ書き出す。
+2. 次を実行し、計画JSONを受け取る。
+   python3 ~/workspace/github/tenko-document-index-space-init/scripts/refresh_plan.py --index /tmp/document-index-hashes.json
+3. 計画の ok が false なら、索引には触れず、mark の引数をそのまま markRefreshChecked の結果として返して終了する。
+4. ok が true なら、upserts を upsertDocuments で投入する（1回最大5件）。各要素の category・title・description・path・dateLabel・contentHash は計画の値をそのまま使い、content は {"$file": 計画の file} とする。投入が失敗したら、それ以上進めず markRefreshChecked の引数 {"ok": false, "reason": "投入に失敗したため", "scannedCount": 計画の scannedCount} を結果として返して終了する。
+5. removals が空でなければ removeDocuments に {"paths": removals} で渡し、戻り値を確認する。refused: true や失敗の場合は成功経路へ進まず、markRefreshChecked の引数 {"ok": false, "reason": 拒否・失敗の理由, "scannedCount": 計画の scannedCount} を結果として返して終了する。
+6. すべて成功したら、mark の引数をそのまま markRefreshChecked の結果として返す。変更が何もなかった場合も同じ。`;
 
 export const Actions = {
   listDocuments: defineAction({
@@ -403,6 +325,25 @@ export const Actions = {
         lastCheckedAt: meta.get("last_checked_at") ?? null,
         lastRefreshRejected: meta.get("last_refresh_rejected") ?? null,
       };
+    },
+  }),
+
+  indexHashes: defineAction({
+    description:
+      "Returns only path and content hash for each indexed document, for the deterministic refresh script.",
+    request: z.object({}),
+    response: z.object({
+      documents: z.array(z.object({ path: z.string(), contentHash: z.string() })),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      await backfillContentHashes(ctx);
+      const rows = await db
+        .select({ path: schema.documents.path, contentHash: schema.documents.contentHash })
+        .from(schema.documents)
+        .where(eq(schema.documents.staged, 0))
+        .orderBy(asc(schema.documents.path));
+      return { documents: rows };
     },
   }),
 

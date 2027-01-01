@@ -22,6 +22,7 @@
 
 - `SPEC.md`：目的、画面構成、データモデル、アクション一覧、差分更新と安全装置、受け入れ条件
 - `space/`：スペースのソース（Reactクライアント、サーバーアクション、Drizzleマイグレーション）
+- `scripts/refresh_plan.py`：差分更新の計画を作る決定的スクリプト（テストは `scripts/test_refresh_plan.py`）
 - `space/DATA-PLAN.md`：データの置き方と更新方式の要約
 - `.github/pull_request_template.md`：PR本文テンプレート
 

@@ -125,17 +125,12 @@ describe("P1: 削除拒否を成功扱いにしない", () => {
     expect(next.ok).toBe(true);
   });
 
-  test("REFRESH_TASKが戻り値確認と失敗記録を指示している", () => {
+  test("REFRESH_TASKは決定的スクリプトの計画実行だけを指示している", () => {
+    expect(REFRESH_TASK).toContain("refresh_plan.py");
+    expect(REFRESH_TASK).toContain("indexHashes");
     expect(REFRESH_TASK).toContain("refused: true");
     expect(REFRESH_TASK).toContain('"ok": false');
-    expect(REFRESH_TASK).toContain("すべての投入と削除が成功した場合にだけ");
-    expect(REFRESH_TASK).toContain("1,500,000 バイトを超える");
-  });
-
-  test("REFRESH_TASKが貴方待ち一覧だけをルート直下の例外として指示している", () => {
-    expect(REFRESH_TASK).toContain('waiting = yf / "貴方待ち一覧.md"');
-    expect(REFRESH_TASK).toContain('scan_file(waiting, "貴方待ち")');
-    expect(REFRESH_TASK).toContain("それ以外のルート直下の .md は対象外");
+    expect(REFRESH_TASK).toContain("本文は読まないでください");
   });
 });
 
@@ -267,5 +262,32 @@ describe("貴方待ち一覧の本文未取り込み", () => {
     expect(r.replaced).toBe(true);
     const list = await Actions.listDocuments.handler(ctx, {});
     expect(list.waitingSummary).toBeNull();
+  });
+});
+
+describe("スクリプト化した差分更新", () => {
+  test("indexHashesはpathとcontentHashだけを返す", async () => {
+    const { ctx } = await setup();
+    const docs = await seed4(ctx);
+    const r = await Actions.indexHashes.handler(ctx, {});
+    expect(r.documents).toHaveLength(4);
+    expect(r.documents.map((d: any) => d.path).sort()).toEqual(
+      docs.map((d) => d.path).sort(),
+    );
+    for (const row of r.documents) {
+      expect(Object.keys(row).sort()).toEqual(["contentHash", "path"]);
+      expect(row.contentHash).toMatch(/^[0-9a-f]{64}$/);
+    }
+  });
+
+  test("説明文が空の変更投入では既存説明文を保持する", async () => {
+    const { ctx } = await setup();
+    const base = { ...doc(1), description: "既存の説明文" };
+    await Actions.replaceIndex.handler(ctx, { documents: [base] });
+    await Actions.upsertDocuments.handler(ctx, {
+      documents: [{ ...base, description: "", content: "# doc1\n新しい本文" }],
+    });
+    const list = await Actions.listDocuments.handler(ctx, {});
+    expect(list.documents[0]?.description).toBe("既存の説明文");
   });
 });
