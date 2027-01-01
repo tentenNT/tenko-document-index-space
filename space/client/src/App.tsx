@@ -14,6 +14,13 @@ const CATEGORY_ORDER = [
   "目標ごとのドキュメント",
 ];
 
+// トップへ固定表示する貴方待ち一覧。正本はMarkdownファイル側にあり、
+// ここでは索引に取り込まれた写しを表示するだけ。
+// サーバー側 domain.ts の WAITING_LIST_PATH と同じ値を保つこと。
+const WAITING_LIST_PATH = "workspace/your_files/貴方待ち一覧.md";
+
+type WaitingSummary = ApiResponse<typeof api, "listDocuments">["waitingSummary"];
+
 function categoryRank(name: string): number {
   const i = CATEGORY_ORDER.indexOf(name);
   return i === -1 ? CATEGORY_ORDER.length : i;
@@ -105,6 +112,79 @@ function DocRow({
   );
 }
 
+function WaitingCard({
+  doc,
+  summary,
+  onOpen,
+}: {
+  doc: Doc | undefined;
+  summary: WaitingSummary;
+  onOpen: (doc: Doc) => void;
+}) {
+  return (
+    <section aria-label="貴方待ち一覧" className="mt-4">
+      <div className="rounded-2xl border border-[var(--accent)] bg-[var(--surface)] px-4 py-3.5">
+        <div className="flex items-baseline gap-2">
+          {doc ? (
+            <button
+              type="button"
+              onClick={() => onOpen(doc)}
+              aria-label="貴方待ち一覧を開く"
+              className="font-mincho text-left text-[17px] leading-snug font-semibold text-[var(--text)] underline decoration-[var(--accent)] decoration-1 underline-offset-4"
+            >
+              貴方待ち一覧
+            </button>
+          ) : (
+            <span className="font-mincho text-[17px] leading-snug font-semibold text-[var(--text)]">
+              貴方待ち一覧
+            </span>
+          )}
+          {summary && (
+            <span className="shrink-0 rounded-full bg-[var(--verm)] px-2 py-0.5 text-[11px] font-bold text-white">
+              全{summary.total}件
+            </span>
+          )}
+        </div>
+        {doc ? (
+          <>
+            {summary && summary.total > 0 && (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {summary.sections
+                  .filter((s) => s.count > 0)
+                  .map((s) => (
+                    <span
+                      key={s.name}
+                      className="rounded-full border border-[var(--border)] px-2.5 py-0.5 text-xs text-[var(--dim)]"
+                    >
+                      {s.name} {s.count}件
+                    </span>
+                  ))}
+              </div>
+            )}
+            {summary && summary.total === 0 && (
+              <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+                今は待ちはないわ。身軽なものね。
+              </p>
+            )}
+            {!summary && (
+              <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+                本文がまだ取り込まれていないから、件数は数えられないわ。「目次を更新」を押してみてちょうだい。
+              </p>
+            )}
+            {doc.description && (
+              <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">{doc.description}</p>
+            )}
+          </>
+        ) : (
+          <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+            まだ目次に取り込まれていないわ。「目次を更新」を押すか、明朝の自動更新を待ってちょうだい。
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
 function Reader({ doc, onBack }: { doc: Doc; onBack: () => void }) {
   const detail = useQuery({
     queryKey: ["document", doc.id],
@@ -186,27 +266,36 @@ export function App() {
   });
 
   const documents = useMemo(() => list.data?.documents ?? [], [list.data]);
+  // 貴方待ち一覧はトップ固定とし、話題一覧・絞り込み・検索からは外す。
+  const waitingDoc = useMemo(
+    () => documents.find((d) => d.path === WAITING_LIST_PATH),
+    [documents],
+  );
+  const restDocuments = useMemo(
+    () => documents.filter((d) => d.path !== WAITING_LIST_PATH),
+    [documents],
+  );
   const categories = useMemo(() => {
-    const names = [...new Set(documents.map((d) => d.category))];
+    const names = [...new Set(restDocuments.map((d) => d.category))];
     return names.sort((a, b) => categoryRank(a) - categoryRank(b) || a.localeCompare(b, "ja"));
-  }, [documents]);
+  }, [restDocuments]);
 
   const newestId = useMemo(() => {
     let best: Doc | undefined;
-    for (const d of documents) {
+    for (const d of restDocuments) {
       if (d.dateLabel && (!best || d.dateLabel > best.dateLabel)) best = d;
     }
     return best?.id;
-  }, [documents]);
+  }, [restDocuments]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return documents.filter((d) => {
+    return restDocuments.filter((d) => {
       if (category !== "すべて" && d.category !== category) return false;
       if (!q) return true;
       return [d.title, d.description, d.category, d.path].some((s) => s.toLowerCase().includes(q));
     });
-  }, [documents, query, category]);
+  }, [restDocuments, query, category]);
 
   const grouped = useMemo(
     () =>
@@ -230,6 +319,15 @@ export function App() {
               <p className="text-sm leading-relaxed text-[var(--dim)]">
                 てんこが作ったドキュメントの一覧よ。話題ごとに分けてあるから、題名をタップすればこの中で読めるわ。新しいものは毎朝取り込むの。
               </p>
+              {/* 読み込み中・通信エラー時に未取り込みと誤表示しないよう、
+                  一覧が取得できた場合にだけ出す。検索・絞り込み中も引っ込める。 */}
+              {list.data && query.trim() === "" && category === "すべて" && (
+                <WaitingCard
+                  doc={waitingDoc}
+                  summary={list.data.waitingSummary}
+                  onOpen={setOpenDoc}
+                />
+              )}
               <div className="mt-4 flex items-center gap-2">
                 <input
                   aria-label="ドキュメントを検索"
