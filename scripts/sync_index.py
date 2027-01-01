@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""ドキュメント目次の索引DBを、Markdownファイル群と差分同期する。
+
+スペースは閲覧専用であり、索引の書き込みはこのスクリプトだけが行う。
+フックから定期的に呼ばれ、成功時は終了コード0、異常時は2、その他の
+失敗は1で終わる。結果はJSONで標準出力へ出す。異常時は索引行に触れず、
+理由を meta へ記録する（スキーマ不整合の場合は記録もしない）。
+
+使い方:
+    python3 sync_index.py --db <app.db のパス> [--home ~]
+
+説明文は冒頭の最初の段落からの機械的な抜粋で、新規分だけに付ける。
+変更分は既存の説明文を保持する。並び順は表示側で決めるため、
+sort_order は使わない。
+"""
+
+import argparse
+import hashlib
+import json
+import re
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+WAITING_LIST_NAME = "貴方待ち一覧.md"
+WAITING_LIST_CATEGORY = "貴方待ち"
+MAX_FILE_BYTES = 1_500_000
+EXCERPT_MAX_CHARS = 140
+
+
+def excerpt(text: str) -> str:
+    """冒頭の最初の段落を説明文として抜粋する。
+
+    見出し・空行・リスト・引用・表・コードフェンス・HTMLコメントは飛ばす。
+    Markdown の強調・リンク・コード記法は外し、長ければ切り詰める。
+    """
+    in_fence = False
+    in_comment = False
+    paragraph: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if in_comment:
+            if "-->" in line:
+                in_comment = False
+            continue
+        if line.startswith("<!--") and "-->" not in line:
+            in_comment = True
+            if paragraph:
+                break
+            continue
+        if line.startswith("```") or line.startswith("~~~"):
+            in_fence = not in_fence
+            if paragraph:
+                break
+            continue
+        if in_fence:
+            continue
+        if not line:
+            if paragraph:
+                break
+            continue
+        if line.startswith(("#", "-", "*", "+", ">", "|", "<!--")):
+            if paragraph:
+                break
+            continue
+        if re.match(r"^\d+[.)]\s", line):
+            if paragraph:
+                break
+            continue
+        paragraph.append(line)
+    joined = " ".join(paragraph)
+    joined = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", joined)
+    joined = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", joined)
+    joined = re.sub(r"(\*\*|\*|`+)", "", joined)
+    joined = re.sub(r"(?<![\w])_([^_]+)_(?![\w])", r"\1", joined)
+    joined = re.sub(r"\s+", " ", joined).strip()
+    if len(joined) > EXCERPT_MAX_CHARS:
+        joined = joined[:EXCERPT_MAX_CHARS].rstrip() + "…"
+    return joined
+
+
+def scan_file(home: Path, path: Path, category: str) -> dict:
+    size = path.stat().st_size
+    if size > MAX_FILE_BYTES:
+        # 全文を読まず、サイズだけで中止判定へ回す。
+        return {
+            "path": str(path.relative_to(home)),
+            "category": category,
+            "title": path.stem,
+            "dateLabel": "",
+            "sha256": "",
+            "size": size,
+            "excerpt": "",
+            "file": str(path),
+        }
+    data = path.read_bytes()
+    head = data[:65536].decode("utf-8", errors="replace")
+    title = ""
+    for line in head.splitlines()[:100]:
+        if line.startswith("# "):
+            title = line[2:].strip()
+            break
+    if not title:
+        title = path.stem
+    m = re.search(r"\d{4}-\d{2}-\d{2}", path.name)
+    return {
+        "path": str(path.relative_to(home)),
+        "category": category,
+        "title": title,
+        "dateLabel": m.group(0) if m else "",
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size": size,
+        "excerpt": excerpt(head),
+        "file": str(path),
+    }
+
+
+def scan(home: Path) -> list[dict]:
+    items: list[dict] = []
+    yf = home / "workspace" / "your_files"
+    if yf.is_dir():
+        waiting = yf / WAITING_LIST_NAME
+        if waiting.is_file():
+            items.append(scan_file(home, waiting, WAITING_LIST_CATEGORY))
+        for folder in sorted(yf.iterdir()):
+            if not folder.is_dir() or folder.name == "proactive_messages":
+                continue
+            for p in sorted(folder.iterdir()):
+                if p.is_file() and p.suffix.lower() == ".md" and p.name != "ドキュメント目次.md":
+                    items.append(scan_file(home, p, folder.name))
+    goals = home / "workspace" / "goals"
+    if goals.is_dir():
+        for files_dir in sorted(goals.glob("*/files")):
+            for p in sorted(files_dir.iterdir()):
+                if p.is_file() and p.suffix.lower() == ".md":
+                    items.append(scan_file(home, p, "目標ごとのドキュメント"))
+    return items
+
+
+
+EXPECTED_COLUMNS = {
+    "documents": {
+        "id", "category", "title", "description", "path", "date_label",
+        "sort_order", "content", "staged", "content_hash",
+    },
+    "meta": {"key", "value"},
+}
+
+
+def schema_ok(con: sqlite3.Connection) -> bool:
+    for table, expected in EXPECTED_COLUMNS.items():
+        cols = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+        if cols != expected:
+            return False
+    return True
+
+
+def meta_set(con: sqlite3.Connection, key: str, value: str) -> None:
+    con.execute(
+        "INSERT INTO meta(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+def sync(home: Path, db_path: Path) -> dict:
+    """同期を実行し、結果 dict を返す。ok=False は異常（索引行は無変更）。"""
+    items = scan(home)
+    scanned = len(items)
+    con = sqlite3.connect(db_path, timeout=30)
+    con.execute("PRAGMA busy_timeout = 30000")
+    try:
+        if not schema_ok(con):
+            return {"ok": False, "reason": "DBスキーマが想定と違うため中止",
+                    "scannedCount": scanned}
+        rows = con.execute(
+            "SELECT path, content_hash FROM documents WHERE staged = 0"
+        ).fetchall()
+        by_path = {path: h for path, h in rows}
+        current = len(by_path)
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+        def abort(reason: str) -> dict:
+            with con:
+                meta_set(con, "last_checked_at", now)
+                meta_set(con, "last_refresh_status", "rejected")
+                meta_set(con, "last_refresh_rejected",
+                         f"{now} 同期中止: {reason}（走査{scanned}件／現在の索引{current}件）")
+            return {"ok": False, "reason": reason, "scannedCount": scanned}
+
+        if scanned == 0 or scanned * 2 < current:
+            return abort("走査件数が異常なため中止")
+        for item in items:
+            if item["size"] > MAX_FILE_BYTES:
+                return abort(f"サイズ上限を超えるファイルがあるため中止: {item['path']}")
+
+        upserts = [it for it in items if by_path.get(it["path"]) != it["sha256"]]
+        scanned_paths = {it["path"] for it in items}
+        removals = [p for p in by_path if p not in scanned_paths]
+        if current - len(removals) < current / 2:
+            return abort("削除で索引が半分未満になるため中止")
+
+        # 投入前に本文を読み、走査時ハッシュと一致することを確かめる。
+        bodies: dict[str, str] = {}
+        for item in upserts:
+            data = Path(item["file"]).read_bytes()
+            if hashlib.sha256(data).hexdigest() != item["sha256"]:
+                return abort(f"走査後にファイルが変わったため中止: {item['path']}")
+            bodies[item["path"]] = data.decode("utf-8", errors="replace")
+
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            for item in upserts:
+                if item["path"] in by_path:
+                    con.execute(
+                        "UPDATE documents SET category=?, title=?, date_label=?, "
+                        "content=?, content_hash=? WHERE path=? AND staged=0",
+                        (item["category"], item["title"], item["dateLabel"],
+                         bodies[item["path"]], item["sha256"], item["path"]),
+                    )
+                else:
+                    con.execute(
+                        "INSERT INTO documents(category, title, description, path, "
+                        "date_label, sort_order, content, staged, content_hash) "
+                        "VALUES(?, ?, ?, ?, ?, 0, ?, 0, ?)",
+                        (item["category"], item["title"], item["excerpt"],
+                         item["path"], item["dateLabel"], bodies[item["path"]],
+                         item["sha256"]),
+                    )
+            for path in removals:
+                con.execute("DELETE FROM documents WHERE path=? AND staged=0", (path,))
+            meta_set(con, "last_checked_at", now)
+            meta_set(con, "last_refresh_status", "ok")
+            if upserts or removals:
+                meta_set(con, "last_refreshed_at", now)
+        return {"ok": True, "reason": "", "scannedCount": scanned,
+                "upserted": len(upserts), "removed": len(removals)}
+    finally:
+        con.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", required=True, help="索引DB（app.db）のパス")
+    parser.add_argument("--home", default=str(Path.home()))
+    args = parser.parse_args()
+    try:
+        result = sync(Path(args.home).expanduser(), Path(args.db).expanduser())
+    except Exception as exc:  # 想定外の失敗も異常として報告する
+        result = {"ok": False, "reason": f"同期に失敗したため中止: {exc}",
+                  "scannedCount": 0}
+        json.dump(result, sys.stdout, ensure_ascii=False)
+        sys.stdout.write("\n")
+        return 1
+    json.dump(result, sys.stdout, ensure_ascii=False)
+    sys.stdout.write("\n")
+    return 0 if result["ok"] else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
